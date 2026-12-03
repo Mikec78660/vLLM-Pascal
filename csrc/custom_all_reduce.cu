@@ -916,6 +916,11 @@ void all_reduce_sum2(fptr_t _fa, torch::Tensor& inp_a, torch::Tensor& inp_b,
   }
 }
 
+// [PASCAL] The qwen38_hc_batch kernels use sm_70+ tensor-core PTX and are
+// compiled out below sm_70 (see sm70_qwen38_hc_batch.cuh). nvcc's device
+// pass parses host functions too, so these launch wrappers must be
+// host-only; the runtime SM70 checks inside them already reject CC 6.x.
+#if !defined(__CUDA_ARCH__)
 void sm70_qwen38_hc_down_local(torch::Tensor input, torch::Tensor packed,
                                torch::Tensor partials, torch::Tensor output,
                                int64_t rank) {
@@ -1268,6 +1273,7 @@ void sm70_qwen38_hc_output_allgather(fptr_t _fa, torch::Tensor& local_block,
   #undef VLLM_LAUNCH_QWEN38_HC_OUTPUT
 #endif
 }
+#endif  // [PASCAL] !__CUDA_ARCH__ — sm70_qwen38_hc_* host wrappers
 
 void top1_argmax(fptr_t _fa, torch::Tensor& input_pair, torch::Tensor& output,
                  fptr_t _reg_buffer, int64_t reg_buffer_sz_bytes) {
