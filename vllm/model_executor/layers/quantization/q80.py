@@ -54,6 +54,15 @@ def _is_pascal_q80_enabled() -> bool:
     return cap is not None and cap[0] == 6
 
 
+
+def _q80_vec_small_m_enabled() -> bool:
+    import vllm.envs as envs
+    return getattr(envs, "VLLM_PASCAL_Q80_VEC_SMALL_M", False)
+
+
+_Q80_VEC_MAX_M = int(__import__("os").environ.get("VLLM_PASCAL_Q80_VEC_MAX_M", "4"))
+
+
 def q80_pack_blocks(
     weight_f32: torch.Tensor,
     block_k: int = 32,
@@ -192,7 +201,7 @@ class Q80LinearMethod(Fp8LinearMethod):
         if x_2d.dtype != torch.float16:
             x_2d = x_2d.to(torch.float16)
         M = x_2d.shape[0]
-        if M == 1:
+        if M == 1 or (M <= _Q80_VEC_MAX_M and _q80_vec_small_m_enabled()):
             out = ops.ggml_mul_mat_vec_a8(layer.weight, x_2d, _GGUF_Q8_0, N)
         else:
             out = ops.ggml_mul_mat_a8(layer.weight, x_2d, _GGUF_Q8_0, N)

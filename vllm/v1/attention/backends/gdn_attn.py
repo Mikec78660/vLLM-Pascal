@@ -613,6 +613,18 @@ def build_gdn_spec_decode_state_contract(
     )
 
 
+
+def _gdn_probe_enabled() -> bool:
+    if not os.environ.get("VLLM_GDN_PROBE"):
+        return False
+    g = globals()
+    n = g.get("_gdn_probe2_n", 0)
+    if n >= 2000:
+        return False
+    g["_gdn_probe2_n"] = n + 1
+    return True
+
+
 class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
 
@@ -1260,6 +1272,13 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 "ddtree_num_tree_tokens_cpu must align with query_start_loc"
             )
 
+        if _gdn_probe_enabled():
+            logger.warning(
+                "GDNPROBE2 use_spec_decode=%s draft_cpu=%s",
+                self.use_spec_decode,
+                None if num_decode_draft_tokens_cpu is None
+                else num_decode_draft_tokens_cpu.tolist(),
+            )
         if not self.use_spec_decode:
             spec_sequence_masks = None
             num_spec_decodes = 0
@@ -1791,6 +1810,13 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             non_spec_query_start_loc = self.non_spec_query_start_loc[: batch_size + 1]
             non_spec_query_start_loc[num_decodes + 1 :].fill_(non_spec_num_query_tokens)
 
+        if _gdn_probe_enabled():
+            logger.warning(
+                "GDNPROBE3 final: masks=%s num_spec_decodes=%s num_prefills=%s "
+                "num_decodes=%s",
+                "SET" if spec_sequence_masks is not None else "NONE",
+                num_spec_decodes, num_prefills, num_decodes,
+            )
         attn_metadata = GDNAttentionMetadata(
             num_prefills=num_prefills,
             num_prefill_tokens=num_prefill_tokens,

@@ -267,6 +267,13 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
             dispatch_cpu_unquantized_gemm(layer, remove_weight=False)
             return
 
+        if _pascal_fp32_lm_head_enabled(layer):
+            layer.weight.data = layer.weight.data.to(torch.float32)
+            layer._pascal_fp32_lm_head = True
+            logger.info_once(
+                "Pascal FP32 lm_head enabled: weight cast to fp32 "
+                "(cuBLAS gemv path for decode).")
+
         maybe_prepare_sm70_lm_head_top1(layer)
 
     def apply(
@@ -278,12 +285,170 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         sm70_out = _maybe_sm70_lm_head_forward(layer, x, bias)
         if sm70_out is not None:
             return sm70_out
+        if _pascal_q8_lm_head_enabled() and not getattr(
+            layer, "_pascal_fp32_lm_head", False
+        ):
+            # Tied / draft lm_head (fp16 embed_tokens): fp32 route never
+            # fires for these, so take the Q8 route directly.
+            if not hasattr(layer, "q80_lm_weight"):
+                if _pascal_q8_lm_head_pack_any(layer):
+                    return _pascal_q8_lm_head_apply(layer, x)
+            else:
+                return _pascal_q8_lm_head_apply(layer, x)
+        if getattr(layer, "_pascal_fp32_lm_head", False):
+            if _pascal_q8_lm_head_enabled():
+                if not hasattr(layer, "q80_lm_weight"):
+                    if _pascal_q8_lm_head_pack(layer):
+                        return _pascal_q8_lm_head_apply(layer, x)
+                else:
+                    return _pascal_q8_lm_head_apply(layer, x)
+            if (
+                x.shape[0] == 1
+                and _pascal_fp16_lm_head_enabled()
+                and layer.weight.dtype == torch.float32
+            ):
+                w16 = getattr(layer, "_pascal_fp16_weight", None)
+                if w16 is None:
+                    w16 = layer.weight.half()
+                    layer._pascal_fp16_weight = w16
+                out = torch.nn.functional.linear(x.half(), w16, None)
+                return out.to(x.dtype)
+            out = torch.nn.functional.linear(
+                x.float(),
+                layer.weight,
+                None if bias is None else bias.float(),
+            )
+            return out.to(x.dtype)
         if envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda_alike():
             return linear_batch_invariant(x, layer.weight, bias)
         return dispatch_unquantized_gemm()(layer, x, layer.weight, bias)
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
         return F.embedding(input_, layer.weight)
+
+
+
+
+def _pascal_q8_lm_head_enabled() -> bool:
+    return os.environ.get("VLLM_PASCAL_Q8_LM_HEAD", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+
+def _pascal_q8_lm_head_pack_any(layer: torch.nn.Module) -> bool:
+    """Q8-pack an fp16 (tied/draft) lm_head weight."""
+    if getattr(layer, "_q8_pack_failed", False):
+        return False
+    if layer.weight.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    try:
+        from vllm import _custom_ops as ops
+        from vllm.model_executor.layers.quantization.q80 import (
+            _GGUF_Q8_0,
+            q80_pack_blocks,
+        )
+
+        packed = q80_pack_blocks(
+            layer.weight.detach().float().cpu(), block_k=32,
+            scale_dtype=torch.float16,
+        )
+        if packed is None:
+            layer._q8_pack_failed = True
+            return False
+        layer.q80_lm_weight = packed.to(layer.weight.device)
+        layer.q80_lm_rows = packed.shape[0]
+        layer._q8_gguf_type = _GGUF_Q8_0
+        layer._q8_ops = ops
+        logger.info(
+            "Pascal Q8 lm_head packed (tied): rows=%d bytes=%.1f MB",
+            packed.shape[0], packed.numel() / 1e6,
+        )
+        return True
+    except Exception:
+        logger.exception("Pascal Q8 tied lm_head pack failed; falling back")
+        layer._q8_pack_failed = True
+        return False
+
+
+def _pascal_q8_lm_head_pack(layer: torch.nn.Module) -> bool:
+    """One-time lazy pack of the fp32 lm_head shard to GGUF Q8_0."""
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.quantization.q80 import (
+        _GGUF_Q8_0,
+        q80_pack_blocks,
+    )
+
+    if getattr(layer, "_q8_pack_failed", False):
+        return False
+    if layer.weight.dtype != torch.float32:
+        return False
+    try:
+        packed = q80_pack_blocks(layer.weight.detach().cpu(), block_k=32,
+                                 scale_dtype=torch.float16)
+        if packed is None:
+            layer._q8_pack_failed = True
+            return False
+        layer.q80_lm_weight = packed.to(layer.weight.device)
+        layer.q80_lm_rows = packed.shape[0]
+        layer._q8_gguf_type = _GGUF_Q8_0
+        layer._q8_ops = ops
+        logger.info(
+            "Pascal Q8 lm_head packed: rows=%d bytes=%.1f MB",
+            packed.shape[0], packed.numel() / 1e6,
+        )
+        return True
+    except Exception:
+        logger.exception("Pascal Q8 lm_head pack failed; falling back")
+        layer._q8_pack_failed = True
+        return False
+
+
+def _pascal_q8_lm_head_apply(layer: torch.nn.Module, x: torch.Tensor):
+    ops = layer._q8_ops
+    x_2d = x.reshape(-1, x.shape[-1])
+    if x_2d.stride(-1) != 1:
+        x_2d = x_2d.contiguous()
+    if x_2d.dtype != torch.float16:
+        x_2d = x_2d.to(torch.float16)
+    n = layer.q80_lm_rows
+    if x_2d.shape[0] == 1:
+        out = ops.ggml_mul_mat_vec_a8(
+            layer.q80_lm_weight, x_2d, layer._q8_gguf_type, n
+        )
+    else:
+        out = ops.ggml_mul_mat_a8(
+            layer.q80_lm_weight, x_2d, layer._q8_gguf_type, n
+        )
+    out = out.view(*x.shape[:-1], n)
+    return out.to(x.dtype)
+
+
+def _pascal_fp16_lm_head_enabled() -> bool:
+    return os.environ.get("VLLM_PASCAL_FP16_LM_HEAD", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def _pascal_fp32_lm_head_enabled(layer: torch.nn.Module) -> bool:
+    """FP32 lm_head for Pascal (CC 6.x): cuBLAS fp16 sgemm picks a
+    64x64-tiled kernel for skinny decode shapes (~9 ms/call on P40); the
+    fp32 path dispatches gemv instead. Only untied ParallelLMHead."""
+    if os.environ.get("VLLM_PASCAL_FP32_LM_HEAD", "").strip().lower() not in (
+        "1", "true", "yes", "on"):
+        return False
+    if layer.__class__.__name__ != "ParallelLMHead":
+        return False  # tied head is the VocabParallelEmbedding itself
+    if getattr(layer, "quant_method", None).__class__.__name__ != (
+        "UnquantizedEmbeddingMethod"):
+        return False
+    w = getattr(layer, "weight", None)
+    return w is not None and w.dtype == torch.float16 and w.is_cuda
+
 
 
 def pad_vocab_size(vocab_size: int, pad_to: int = DEFAULT_VOCAB_PADDING_SIZE) -> int:

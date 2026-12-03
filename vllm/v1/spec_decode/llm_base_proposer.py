@@ -522,7 +522,10 @@ class SpecDecodeBaseProposer:
         elif cudagraph_mode.mixed_mode() in [
             CUDAGraphMode.PIECEWISE,
             CUDAGraphMode.FULL,
-        ]:
+        ] or (
+            envs.VLLM_PASCAL_DRAFT_GRAPH
+            and cudagraph_mode.has_full_cudagraphs()
+        ):
             eagle_cudagraph_mode = CUDAGraphMode.PIECEWISE
         else:
             eagle_cudagraph_mode = CUDAGraphMode.NONE

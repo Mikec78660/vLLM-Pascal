@@ -4908,6 +4908,20 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and attn_metadata.num_prefills == 0
             and attn_metadata.num_decodes == 0
         )
+        if os.environ.get("VLLM_GDN_PROBE") and getattr(self, "_gdn_probe_n", 0) < 1000:
+            if not torch.cuda.is_current_stream_capturing():
+                self._gdn_probe_n = getattr(self, "_gdn_probe_n", 0) + 1
+                logger.warning(
+                    "GDNPROBE %s prefills=%s decodes=%s spec=%s num_spec_decodes=%s "
+                    "num_actual_tokens=%s draft=%s",
+                    self.prefix, attn_metadata.num_prefills,
+                    attn_metadata.num_decodes,
+                    "SET" if attn_metadata.spec_sequence_masks is not None else "NONE",
+                    attn_metadata.num_spec_decodes,
+                    attn_metadata.num_actual_tokens,
+                    None if attn_metadata.spec_sequence_masks is None
+                    else int(attn_metadata.spec_sequence_masks.sum().item()),
+                )
         if ddtree_requires_branch and not ddtree_tree_gdn_pure_spec:
             raise RuntimeError(
                 "DDTree branched Qwen GDN state replay currently supports only "

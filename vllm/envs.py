@@ -196,6 +196,8 @@ if TYPE_CHECKING:
     VLLM_SM70_SHARED_GATE_MAX_M: int = 64
     VLLM_SM70_FP8_DEQUANT_FALLBACK: bool = True
     VLLM_PASCAL_FP8_Q80: bool = True
+    VLLM_PASCAL_Q80_VEC_SMALL_M: bool = False
+    VLLM_PASCAL_DRAFT_GRAPH: bool = False
     VLLM_SM70_FP8_TURBOMIND: bool = True
     VLLM_SM70_FP8_DENSE_GATED_SILU: bool = True
     VLLM_SM70_NVFP4_TURBOMIND: bool = True
@@ -1844,6 +1846,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_PASCAL_FP8_Q80": lambda: bool(
         int(os.getenv("VLLM_PASCAL_FP8_Q80", "1"))
     ),
+    "VLLM_PASCAL_Q80_VEC_SMALL_M": lambda: bool(int(os.getenv("VLLM_PASCAL_Q80_VEC_SMALL_M", "0"))),
+    "VLLM_PASCAL_DRAFT_GRAPH": lambda: bool(int(os.getenv("VLLM_PASCAL_DRAFT_GRAPH", "0"))),
     # V100/SM70 block-FP8 dense path using TurboMind W8A16. Default-on matches
     # 0.0.3 for SM70 dense FP8; MoE route policy is controlled below.
     "VLLM_SM70_FP8_TURBOMIND": lambda: bool(
