@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
+import io
 from collections.abc import Iterable
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
@@ -10,10 +11,13 @@ from torch import nn
 from transformers import Qwen3Config
 
 from vllm import _custom_ops as ops
-from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.config.sm70_runtime import capture_runtime_trace
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -21,6 +25,7 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -34,13 +39,20 @@ from vllm.model_executor.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
 )
 from vllm.multimodal.inputs import NestedTensors
+from vllm.platforms import current_platform
 from vllm.transformers_utils.config import set_default_rope_theta
+from vllm.transformers_utils.repo_utils import get_hf_file_bytes
 from vllm.v1.attention.backend import AttentionType
+from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+    get_eagle3_aux_layers_from_config,
+)
 
+from .dflash_sm70 import dflash_layered_rms_norm_sm70
 from .qwen2 import Qwen2MLP as Qwen3MLP
 from .qwen3 import Qwen3ForCausalLM
 from .utils import (
     AutoWeightsLoader,
+    WeightsMapper,
     get_draft_quant_config,
     maybe_prefix,
     process_eagle_weight,
@@ -49,43 +61,116 @@ from .utils import (
 logger = init_logger(__name__)
 
 
-def _get_dflash_per_layer_sliding_window(
-    config: Qwen3Config,
-    layer_idx: int,
-) -> int | None:
+_SLIDING_ATTENTION = "sliding_attention"
+
+
+def _dflash_context_projection_dtype(projection: nn.Module) -> torch.dtype | None:
+    method = getattr(projection, "quant_method", None)
+    kernel = getattr(method, "kernel", None)
+    dtype = getattr(kernel, "input_dtype", None)
+    if dtype in (torch.float16, torch.bfloat16, torch.float32):
+        return dtype
+    weight = getattr(projection, "weight", None)
+    if weight is not None and weight.is_floating_point():
+        return weight.dtype
+    # Packed weights have no floating weight parameter. Their quantization
+    # method declares the projection operand dtype independently of storage.
+    dtype = getattr(method, "params_dtype", None)
+    return dtype if dtype in (torch.float16, torch.bfloat16, torch.float32) else None
+
+
+def _dflash_layer_causal(config: Qwen3Config, layer_idx: int) -> bool:
+    """Resolve explicit causality before falling back to legacy layer defaults."""
+    is_causal = getattr(config, "is_causal", None)
+    if is_causal is not None:
+        return bool(is_causal)
+    override = (getattr(config, "dflash_config", None) or {}).get("causal")
+    if override is not None:
+        return bool(override)
     layer_types = getattr(config, "layer_types", None)
-    if layer_types is None:
-        return None
-    layer_type = layer_types[layer_idx]
-    if layer_type == "sliding_attention":
-        return getattr(config, "sliding_window", None)
-    if layer_type == "full_attention":
-        return None
-    raise ValueError(f"Invalid DFlash layer_type {layer_type}")
+    return bool(layer_types) and layer_types[layer_idx] == _SLIDING_ATTENTION
 
 
-def _debug_sync_context_kv_enabled() -> bool:
-    return envs.VLLM_DFLASH_SYNC_CONTEXT_KV
+def dflash_has_any_non_causal(config: Qwen3Config) -> bool:
+    """Whether the draft needs a non-causal-capable backend, resolved from config
+    (config mirror of the model's ``get_draft_attn_causal``, usable pre-build)."""
+    return not all(
+        _dflash_layer_causal(config, i) for i in range(config.num_hidden_layers)
+    )
 
 
-def _skip_context_kv_precompute_enabled() -> bool:
-    return envs.VLLM_DFLASH_SKIP_CONTEXT_KV_PRECOMPUTE
+def _get_dflash_fc_input_size(vllm_config: VllmConfig) -> int:
+    spec_config = vllm_config.speculative_config
+    config = spec_config.draft_model_config.hf_config
+    aux_layers = get_eagle3_aux_layers_from_config(spec_config)
+    num_features_to_use = len(aux_layers) if aux_layers else config.num_hidden_layers
+    target_hidden_size = (
+        getattr(config, "target_hidden_size", None) or config.hidden_size
+    )
+    return target_hidden_size * num_features_to_use
 
 
-def _debug_context_kv_enabled() -> bool:
-    return envs.VLLM_DFLASH_DEBUG_CONTEXT_KV
+def _resolve_layer_attention(
+    config: Qwen3Config, layer_idx: int
+) -> tuple[int | None, bool]:
+    """Resolve ``(sliding_window, causal)`` for one DFlash draft layer.
 
+    +----------------------+-------------------------+--------------------------------+
+    | Config               | ``layer_type``          | *``causal``                    |
+    +======================+=========================+================================+
+    | ``layer_types``      | SWA if ``use_swa``      | True if ``layer_types[i]=SWA`` |
+    |                      | else ``layer_types[i]`` | else False                     |
+    +----------------------+-------------------------+--------------------------------+
+    | ``layer_types=None`` | SWA                     | False                          |
+    | + ``use_swa=True``   |                         |                                |
+    +----------------------+-------------------------+--------------------------------+
+    | ``layer_types=None`` | Full                    | False                          |
+    | + ``use_swa=False``  |                         |                                |
+    +----------------------+-------------------------+--------------------------------+
+    * If ``dflash_config.causal`` is set, its value overrides ``causal`` for all layers.
 
-def _dump_draft_layer_hiddens_enabled() -> bool:
-    return envs.VLLM_DFLASH_DUMP_LAYER_HIDDENS
+    This is to support a varied ecosystem of checkpoints, including:
+    - XiaomiMiMo/MiMo-V2.5-Pro-FP4-DFlash (sets "use_swa", assumes non-causal)
+    - z-lab/gemma-4-31B-it-DFlash (has mixed layer types, assumes causal only for SWA)
+    - z-lab/Qwen3.5-9B-DFlash ("standard" DFlash, all full attn, assumes non-causal)
+    """
+    dflash_config = getattr(config, "dflash_config", None) or {}
+    layer_types = getattr(config, "layer_types", None)
+    use_swa = dflash_config.get("use_swa", False)
 
+    any_sliding = False
+    if layer_types is not None:
+        num_sliding = sum(lt == _SLIDING_ATTENTION for lt in layer_types)
+        any_sliding = num_sliding > 0
+        # Mixed sliding/full attention needs multiple KV groups (V2 runner only).
+        if (
+            0 < num_sliding < len(layer_types)
+            and not get_current_vllm_config().use_v2_model_runner
+        ):
+            raise NotImplementedError(
+                "DFlash drafters with mixed sliding/full attention require "
+                "the V2 model runner; relaunch with "
+                "VLLM_USE_V2_MODEL_RUNNER=1."
+            )
 
-def _dump_draft_layer0_components_enabled() -> bool:
-    return envs.VLLM_DFLASH_DUMP_LAYER0_COMPONENTS
+    # ``use_swa`` forces SWA on every layer, even an all-full ``layer_types``.
+    if layer_types is None or (use_swa and not any_sliding):
+        is_sliding = use_swa
+    else:
+        is_sliding = layer_types[layer_idx] == _SLIDING_ATTENTION
 
+    sliding_window = None
+    if is_sliding:
+        sliding_window = dflash_config.get(
+            "swa_window_size", getattr(config, "sliding_window", None)
+        )
+        if sliding_window is None:
+            raise ValueError(
+                "DFlash sliding attention requires a window size configured in "
+                "dflash_config.swa_window_size or the top-level sliding_window."
+            )
 
-def _dump_draft_attn_components_enabled() -> bool:
-    return envs.VLLM_DFLASH_DUMP_ATTN_COMPONENTS
+    return sliding_window, _dflash_layer_causal(config, layer_idx)
 
 
 class DFlashQwen3Attention(nn.Module):
@@ -105,16 +190,18 @@ class DFlashQwen3Attention(nn.Module):
         head_dim: int | None = None,
         rms_norm_eps: float = 1e-06,
         attention_bias: bool = False,
+        add_swa_attention_sink_bias: bool = False,
+        sliding_window: int | None = None,
+        causal: bool = False,
+        is_neox_style: bool = True,
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         attn_type: str = AttentionType.DECODER,
-        per_layer_sliding_window: int | None = None,
     ) -> None:
         super().__init__()
         self.layer_name = prefix
         self.hidden_size = hidden_size
-        self.per_layer_sliding_window = per_layer_sliding_window
         tp_size = get_tensor_model_parallel_world_size()
         self.total_num_heads = num_heads
         assert self.total_num_heads % tp_size == 0
@@ -150,8 +237,22 @@ class DFlashQwen3Attention(nn.Module):
         self.rotary_emb = get_rope(
             self.head_dim,
             max_position=max_position,
+            is_neox_style=is_neox_style,
             rope_parameters=rope_parameters,
         )
+        self.is_neox_style = bool(is_neox_style)
+        logger.info_once(
+            "DFlash draft RoPE layout resolved from its own config: neox=%s.",
+            self.is_neox_style,
+        )
+
+        self.attention_sink_bias = (
+            torch.nn.Parameter(torch.empty(self.num_heads), requires_grad=False)
+            if add_swa_attention_sink_bias
+            else None
+        )
+
+        self.sliding_window = sliding_window
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -159,14 +260,20 @@ class DFlashQwen3Attention(nn.Module):
             num_kv_heads=self.num_kv_heads,
             cache_config=cache_config,
             quant_config=quant_config,
+            per_layer_sliding_window=sliding_window,
             prefix=f"{prefix}.attn",
             attn_type=attn_type,
-            per_layer_sliding_window=per_layer_sliding_window,
+            sinks=self.attention_sink_bias,
         )
+        # The in-tree FlashAttention-V100 backend uses this marker to select
+        # its DFlash-compatible non-causal paged-prefill fallback.
         self.attn.is_dflash_draft_attn = True
+        self.attn.dflash_expected_causal = causal
+        self.attn.dflash_expected_sliding_window = sliding_window
+        self.attn.dflash_rope_is_neox_style = self.is_neox_style
+        self.causal = causal
         self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
-        self._attn_components_dumped = False
 
     def forward(
         self,
@@ -177,79 +284,96 @@ class DFlashQwen3Attention(nn.Module):
         with the context K/V from the target model's hidden states. This forward op
         computes attention for the query tokens only.
         See also: precompute_and_store_context_kv"""
-        qkv = F.linear(hidden_states, self.qkv_proj.weight, self.qkv_proj.bias)
+        qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-        # Per-head RMSNorm
-        q_shape, k_shape = q.shape, k.shape
-        q = self.q_norm(
-            q.view(*q_shape[:-1], q_shape[-1] // self.head_dim, self.head_dim)
-        ).view(q_shape)
-        k = self.k_norm(
-            k.view(*k_shape[:-1], k_shape[-1] // self.head_dim, self.head_dim)
-        ).view(k_shape)
-
-        q, k = self.rotary_emb(positions, q, k)
-
-        attn_output = self.attn(q, k, v)
-        output, _ = self.o_proj(attn_output)
-        if (
-            _dump_draft_attn_components_enabled()
-            and not self._attn_components_dumped
-            and positions.shape[-1] == 17
-            and int(positions.max().item()) > 0
-            and ".layers.32.self_attn" in self.layer_name
-        ):
-            dump_path = f"/tmp/dflash_draft_attn_components_pid{os.getpid()}.pt"
-            torch.save(
-                {
-                    "positions": positions.detach().cpu(),
-                    "q": q.detach().to(torch.float16).cpu(),
-                    "k": k.detach().to(torch.float16).cpu(),
-                    "v": v.detach().to(torch.float16).cpu(),
-                    "attn_output": attn_output.detach().to(torch.float16).cpu(),
-                    "o_proj_output": output.detach().to(torch.float16).cpu(),
-                },
-                dump_path,
+        fused_prep = getattr(self, "_sm70_dflash2_qk_rope", False)
+        if fused_prep:
+            q = torch.empty_like(q)
+            k = torch.empty_like(k)
+            torch.ops.vllm.sm70_dflash2_qk_norm_rope_cache(
+                qkv,
+                q,
+                k,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                self.q_norm.variance_epsilon,
+                self.attn.layer_name,
             )
-            self._attn_components_dumped = True
-            logger.warning("Saved DFlash draft attn components to %s", dump_path)
+        else:
+            # Per-head RMSNorm
+            q_shape, k_shape = q.shape, k.shape
+            q = self.q_norm(
+                q.view(*q_shape[:-1], q_shape[-1] // self.head_dim, self.head_dim)
+            ).view(q_shape)
+            k = self.k_norm(
+                k.view(*k_shape[:-1], k_shape[-1] // self.head_dim, self.head_dim)
+            ).view(k_shape)
+
+            q, k = self.rotary_emb(positions, q, k)
+        attn_output = self.attn(q, k, v, kv_cache_updated=fused_prep)
+        output_input_scale = getattr(self, "output_input_scale", 1.0)
+        if output_input_scale != 1.0:
+            attn_output = attn_output / output_input_scale
+        output, _ = self.o_proj(attn_output)
         return output
 
 
 class DFlashQwen3DecoderLayer(nn.Module):
+    attention_cls = DFlashQwen3Attention
+
     def __init__(
         self,
         vllm_config: VllmConfig,
         *,
         config: Qwen3Config,
+        layer_idx: int,
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
-        layer_idx: int,
         prefix: str = "",
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
         set_default_rope_theta(config, default_theta=1000000)
         attn_type = AttentionType.DECODER
-        per_layer_sliding_window = _get_dflash_per_layer_sliding_window(
-            config, layer_idx
+
+        # DFlash drafts store the sink-bias flag inside dflash_config; fall back
+        # to the top-level attribute used by other (e.g. MiMo) configs.
+        dflash_config = getattr(config, "dflash_config", None) or {}
+        add_swa_attention_sink_bias = dflash_config.get(
+            "attention_sink_bias",
+            getattr(config, "add_swa_attention_sink_bias", False),
         )
 
-        self.self_attn = DFlashQwen3Attention(
+        # Resolve this layer's attention mode (full vs sliding window, causal vs
+        # non-causal) from the draft config.
+        sliding_window, causal = _resolve_layer_attention(config, layer_idx)
+
+        # RoPE layout. The rotation applies to the draft's own Q/K, so this is
+        # fixed by how the head was distilled, not by the target. A mismatch is
+        # silent and collapses acceptance, so an interleaved-trained checkpoint
+        # must declare it; released DFlash checkpoints otherwise use neox.
+        is_neox_style = getattr(config, "is_neox_style", True)
+
+        self.self_attn = self.attention_cls(
             hidden_size=self.hidden_size,
             num_heads=config.num_attention_heads,
             max_position=config.max_position_embeddings,
             num_kv_heads=config.num_key_value_heads,
             rms_norm_eps=config.rms_norm_eps,
             attention_bias=getattr(config, "attention_bias", False),
+            add_swa_attention_sink_bias=add_swa_attention_sink_bias,
+            sliding_window=sliding_window,
+            causal=causal,
+            is_neox_style=is_neox_style,
             head_dim=getattr(config, "head_dim", None),
             cache_config=cache_config,
             quant_config=quant_config,
             rope_parameters=config.rope_parameters,
             prefix=f"{prefix}.self_attn",
             attn_type=attn_type,
-            per_layer_sliding_window=per_layer_sliding_window,
         )
         self.mlp = Qwen3MLP(
             hidden_size=self.hidden_size,
@@ -262,7 +386,6 @@ class DFlashQwen3DecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
-        self._layer0_components_dumped = False
 
     def forward(
         self,
@@ -275,49 +398,61 @@ class DFlashQwen3DecoderLayer(nn.Module):
         else:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
-        ln_out = hidden_states
 
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
         )
-        attn_out = hidden_states
 
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        post_attn_ln_out = hidden_states
         hidden_states = self.mlp(hidden_states)
-        if (
-            _dump_draft_layer0_components_enabled()
-            and not self._layer0_components_dumped
-            and positions.shape[-1] == 17
-            and int(positions.max().item()) > 0
-            and ".layers.32.self_attn" in self.self_attn.layer_name
-        ):
-            mlp_gate_up, _ = self.mlp.gate_up_proj(post_attn_ln_out)
-            mlp_act_out = self.mlp.act_fn(mlp_gate_up)
-            dump_path = f"/tmp/dflash_draft_layer0_components_pid{os.getpid()}.pt"
-            torch.save(
-                {
-                    "positions": positions.detach().cpu(),
-                    "input_layernorm_out": ln_out.detach().to(torch.float16).cpu(),
-                    "self_attn_out": attn_out.detach().to(torch.float16).cpu(),
-                    "post_attention_layernorm_out": post_attn_ln_out.detach()
-                    .to(torch.float16)
-                    .cpu(),
-                    "mlp_gate_up": mlp_gate_up.detach().to(torch.float16).cpu(),
-                    "mlp_act_out": mlp_act_out.detach().to(torch.float16).cpu(),
-                    "mlp_out": hidden_states.detach().to(torch.float16).cpu(),
-                    "residual": residual.detach().to(torch.float16).cpu(),
-                },
-                dump_path,
-            )
-            self._layer0_components_dumped = True
-            logger.warning("Saved DFlash draft layer0 components to %s", dump_path)
         return hidden_states, residual
+
+
+def _has_dense_qkv_weight(attn: nn.Module) -> bool:
+    """True when ``attn.qkv_proj.weight`` is the plain ``[N, K]`` matrix.
+
+    Quantized checkpoints keep packed codes under the same attribute name, so
+    slicing rows out of it silently yields a differently shaped tensor.
+    """
+    return isinstance(
+        getattr(attn.qkv_proj, "quant_method", None), UnquantizedLinearMethod
+    )
 
 
 @support_torch_compile
 class DFlashQwen3Model(nn.Module):
+    decoder_layer_cls = DFlashQwen3DecoderLayer
+
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_substr={
+            "midlayer.": "layers.0.",
+            # Muse-Glimmer-30B-assistant names the aux-hidden-state encoder
+            # `encoder.fc` / `encoder.output_norm_enc`; this head calls them
+            # `fc` / `hidden_norm`. Same tensors and shapes, different names.
+            "encoder.output_norm_enc.": "hidden_norm.",
+            "encoder.fc.": "fc.",
+        },
+    )
+
+    def _make_context_projection(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        input_size: int,
+        output_size: int,
+        prefix: str,
+    ) -> nn.Module:
+        return ReplicatedLinear(
+            input_size=input_size,
+            output_size=output_size,
+            bias=False,
+            params_dtype=vllm_config.model_config.dtype,
+            quant_config=self.quant_config,
+            prefix=prefix,
+            return_bias=False,
+        )
+
     def __init__(
         self,
         *,
@@ -346,37 +481,37 @@ class DFlashQwen3Model(nn.Module):
             prefix=maybe_prefix(prefix, "embed_tokens"),
         )
 
+        # Masked query slots are fed to the draft as `mask_token_id`. Most DFlash
+        # checkpoints will have the mask embedding in the vocabulary embedding table
+        # at that slot id. Some checkpoints (XiaomiMiMo/MiMo-V2.5-Pro-FP4-DFlash) ship
+        # with a separate mask embedding tensor to use instead. When present, we load it
+        # and substitute it for embed_tokens[mask_token_id] when computing embeddings.
+        self.mask_token_id = drafter_config.get("mask_token_id")
+        self.mask_embedding = nn.Parameter(
+            torch.zeros(self.config.hidden_size, dtype=vllm_config.model_config.dtype),
+            requires_grad=False,
+        )
+        self.has_separate_mask_embedding = False
+
         self.layers = nn.ModuleList(
             [
-                DFlashQwen3DecoderLayer(
+                self.decoder_layer_cls(
                     current_vllm_config,
                     config=self.config,
+                    layer_idx=layer_idx,
                     cache_config=current_vllm_config.cache_config,
                     quant_config=self.quant_config,
-                    layer_idx=layer_idx,
                     prefix=maybe_prefix(prefix, f"layers.{layer_idx + start_layer_id}"),
                 )
                 for layer_idx in range(self.config.num_hidden_layers)
             ]
         )
         if self.use_aux_hidden_state:
-            num_features_to_use = self.config.num_hidden_layers
-            if "target_layer_ids" in drafter_config:
-                num_features_to_use = len(drafter_config["target_layer_ids"])
-            elif "layer_ids" in drafter_config:
-                num_features_to_use = len(drafter_config["layer_ids"])
-            if hasattr(self.config, "target_hidden_size"):
-                fc_input_size = self.config.target_hidden_size * num_features_to_use
-            else:
-                fc_input_size = self.config.hidden_size * num_features_to_use
-            self.fc = ReplicatedLinear(
-                input_size=fc_input_size,
+            self.fc = self._make_context_projection(
+                vllm_config=vllm_config,
+                input_size=_get_dflash_fc_input_size(vllm_config),
                 output_size=self.config.hidden_size,
-                bias=False,
-                params_dtype=vllm_config.model_config.dtype,
-                quant_config=self.quant_config,
                 prefix=maybe_prefix(prefix, "fc"),
-                return_bias=False,
             )
         self.hidden_norm = RMSNorm(
             self.config.hidden_size,
@@ -386,11 +521,72 @@ class DFlashQwen3Model(nn.Module):
             self.config.hidden_size,
             eps=self.config.rms_norm_eps,
         )
-        self._debug_context_kv_dumped = False
-        self._draft_layer_hiddens_dumped = False
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.embed_tokens(input_ids)
+        embeds = self.embed_tokens(input_ids)
+        if self.has_separate_mask_embedding and self.mask_token_id is not None:
+            # Replace masked slots with the dedicated mask embedding.
+            is_mask = (input_ids == self.mask_token_id).unsqueeze(-1)
+            embeds = torch.where(is_mask, self.mask_embedding.to(embeds.dtype), embeds)
+        return embeds
+
+    def _build_context_kv_buffers(
+        self,
+        layers_attn: list[nn.Module],
+        has_bias: bool,
+    ) -> None:
+        self._hidden_norm_weight = self.hidden_norm.weight.data
+
+        # KV projection weights: [num_layers * 2 * kv_size, hidden_size].
+        # Only a plain nn.Linear keeps that matrix in `.weight`; a quantized
+        # draft checkpoint stores packed codes there instead (NVFP4 packs two
+        # values per byte, so the tensor is [N, K // 2]), and the dense rows
+        # are reachable only through the quantization method. That method is
+        # not usable yet -- this builder runs at the end of load_weights,
+        # before process_weights_after_loading -- so defer the fusion to the
+        # first projection instead. See _fuse_dense_kv_weight.
+        self._context_kv_attn_layers = layers_attn
+        if all(_has_dense_qkv_weight(a) for a in layers_attn):
+            kv_weights = [a.qkv_proj.weight[a.q_size :] for a in layers_attn]
+            self._fused_kv_weight: torch.Tensor | None = torch.cat(kv_weights, dim=0)
+        else:
+            self._fused_kv_weight = None
+        if has_bias:
+            kv_biases = [a.qkv_proj.bias[a.q_size :] for a in layers_attn]
+            self._fused_kv_bias: torch.Tensor | None = torch.cat(kv_biases, dim=0)
+        else:
+            self._fused_kv_bias = None
+
+        # K-norm weights stacked into one contiguous [num_layers, head_dim]
+        # tensor so the per-layer K-norm runs as a single grouped kernel.
+        self._k_norm_weights = torch.stack(
+            [a.k_norm.weight.data for a in layers_attn], dim=0
+        ).contiguous()
+        if (
+            capture_runtime_trace().dflash.value("context_kv")
+            and get_tensor_model_parallel_rank() == 0
+        ):
+            row_diffs = (
+                self._k_norm_weights.float()
+                .sub(self._k_norm_weights[0].float())
+                .abs()
+                .amax(dim=-1)
+                .tolist()
+            )
+            logger.warning(
+                "DFlash loaded context K-norm weight diagnostics: shape=%s "
+                "max_diff_from_layer0=%s",
+                tuple(self._k_norm_weights.shape),
+                row_diffs,
+            )
+        # The grouped call below relies on the stable-ABI RMSNorm extension
+        # selecting one weight row per outer (layer) index. Older binaries
+        # silently accepted the 2-D tensor but applied row zero to every
+        # layer, which severely lowers DFlash acceptance without affecting
+        # target-only output quality. Verify the loaded binary once before
+        # trusting its grouped result.
+        self._batched_k_norm_runtime_verified: bool | None = None
+        self._sm70_context_k_debugged = False
 
     def _build_fused_kv_buffers(self) -> None:
         """Build fused weight buffers for precompute_and_store_context_kv.
@@ -404,19 +600,7 @@ class DFlashQwen3Model(nn.Module):
         attn0 = layers_attn[0]
         has_bias = attn0.qkv_proj.bias is not None
 
-        self._hidden_norm_weight = self.hidden_norm.weight.data
-
-        # KV projection weights: [num_layers * 2 * kv_size, hidden_size]
-        kv_weights = [a.qkv_proj.weight[a.q_size :] for a in layers_attn]
-        self._fused_kv_weight = torch.cat(kv_weights, dim=0)
-        if has_bias:
-            kv_biases = [a.qkv_proj.bias[a.q_size :] for a in layers_attn]
-            self._fused_kv_bias: torch.Tensor | None = torch.cat(kv_biases, dim=0)
-        else:
-            self._fused_kv_bias = None
-
-        # K-norm weights: list of [head_dim] tensors, one per layer.
-        self._k_norm_weights = [a.k_norm.weight.data for a in layers_attn]
+        self._build_context_kv_buffers(layers_attn, has_bias)
 
         # RoPE parameters
         self._rope_head_size = attn0.rotary_emb.head_size
@@ -447,11 +631,164 @@ class DFlashQwen3Model(nn.Module):
         # References to inner Attention layers for direct cache writes
         self._attn_layers = [layer.self_attn.attn for layer in self.layers]
 
+    def _fuse_dense_kv_weight(self, dtype: torch.dtype, device: torch.device) -> None:
+        """Build the fused context K/V matrix for a quantized draft head.
+
+        Feeding an identity matrix through the layer's own quantization
+        method returns the dense transposed weight, whatever the packing is,
+        so this needs no knowledge of NVFP4/FP8/marlin layouts. Runs once, on
+        the first context projection, when process_weights_after_loading has
+        completed. The per-step decode path keeps using the quantized
+        weights; only this prefill-time fusion is materialized dense.
+        """
+        rows = []
+        for attn in self._context_kv_attn_layers:
+            qkv = attn.qkv_proj
+            eye = torch.eye(qkv.input_size_per_partition, dtype=dtype, device=device)
+            weight_t = qkv.quant_method.apply(qkv, eye, None)
+            rows.append(weight_t.t()[attn.q_size :].contiguous())
+            del eye, weight_t
+        self._fused_kv_weight = torch.cat(rows, dim=0)
+
+    def _project_context_kv(
+        self,
+        context_states: torch.Tensor,
+        num_ctx: int,
+        num_layers: int,
+        num_kv_heads: int,
+        head_dim: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._fused_kv_weight is None:
+            self._fuse_dense_kv_weight(context_states.dtype, context_states.device)
+        # --- Fused KV projection (one GEMM for all layers) ---
+        normed_context_states = self._normalize_context_states(context_states)
+        all_kv_flat = F.linear(
+            normed_context_states, self._fused_kv_weight, self._fused_kv_bias
+        )
+        # Single contiguous copy that separates K/V and transposes to
+        # layer-major layout.  Result: [2, L, num_ctx, nkv, hd] contiguous.
+        # Indexing dim-0 gives contiguous [L, num_ctx, nkv, hd] for K and V.
+        all_kv = (
+            all_kv_flat.view(num_ctx, num_layers, 2, num_kv_heads, head_dim)
+            .permute(2, 1, 0, 3, 4)
+            .contiguous()
+        )
+        all_k = all_kv[0]  # [L, num_ctx, nkv, hd], contiguous
+        all_v = all_kv[1]  # [L, num_ctx, nkv, hd], contiguous
+        return all_k, all_v
+
+    def _normalize_context_states(self, context_states: torch.Tensor) -> torch.Tensor:
+        normed_context_states = torch.empty_like(context_states)
+        ops.rms_norm(
+            normed_context_states,
+            context_states,
+            self._hidden_norm_weight,
+            self._rms_norm_eps,
+        )
+        return normed_context_states
+
+    def _normalize_context_k_per_layer(self, all_k: torch.Tensor) -> torch.Tensor:
+        """Reference path that works with pre-batched-weight RMSNorm binaries."""
+        all_k_normed = torch.empty_like(all_k)
+        for layer_idx in range(all_k.shape[0]):
+            ops.rms_norm(
+                all_k_normed[layer_idx],
+                all_k[layer_idx],
+                self._k_norm_weights[layer_idx],
+                self._rms_norm_eps,
+            )
+        return all_k_normed
+
+    def _verify_batched_context_k_norm_runtime(
+        self, dtype: torch.dtype, device: torch.device
+    ) -> bool:
+        """Check the loaded stable extension with nonzero per-layer inputs."""
+        num_layers, hidden_size = self._k_norm_weights.shape
+        probe = torch.ones(
+            (num_layers, 1, 1, hidden_size),
+            dtype=dtype,
+            device=device,
+        )
+        grouped = torch.empty_like(probe)
+        ops.rms_norm(
+            grouped,
+            probe,
+            self._k_norm_weights,
+            self._rms_norm_eps,
+        )
+        per_layer = self._normalize_context_k_per_layer(probe)
+        return torch.equal(grouped, per_layer)
+
+    def _normalize_context_k(self, all_k: torch.Tensor) -> torch.Tensor:
+        # --- Grouped RMSNorm K across all layers ([L, num_ctx, nkv, hd]) ---
+        # The weight is selected per layer by the outermost (layer) index.
+        if (
+            all_k.is_cuda
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(70)
+        ):
+            logger.info_once(
+                "Using the fused per-layer DFlash context K RMSNorm fast path on SM70."
+            )
+            grouped = dflash_layered_rms_norm_sm70(
+                all_k, self._k_norm_weights, self._rms_norm_eps
+            )
+            if (
+                capture_runtime_trace().dflash.value("context_kv")
+                and not self._sm70_context_k_debugged
+                and get_tensor_model_parallel_rank() == 0
+                and bool(torch.count_nonzero(all_k).item())
+            ):
+                reference = self._normalize_context_k_per_layer(all_k)
+                diff = grouped.float().sub(reference.float()).abs()
+                logger.warning(
+                    "DFlash fused SM70 context K-norm diagnostics: "
+                    "input_shape=%s max_diff=%.9g mean_diff=%.9g",
+                    tuple(all_k.shape),
+                    float(diff.max().item()),
+                    float(diff.mean().item()),
+                )
+                self._sm70_context_k_debugged = True
+            return grouped
+
+        runtime_verified = getattr(self, "_batched_k_norm_runtime_verified", None)
+        if runtime_verified is None:
+            # This one-time comparison is normally consumed by model profiling
+            # or warmup. Use synthetic nonzero inputs so an all-zero dummy run
+            # cannot falsely approve a stale binary. The equality check
+            # deliberately synchronizes once: silently using the wrong K
+            # weights is a much larger failure than a cold startup fence.
+            runtime_verified = self._verify_batched_context_k_norm_runtime(
+                all_k.dtype, all_k.device
+            )
+            self._batched_k_norm_runtime_verified = runtime_verified
+            if not runtime_verified:
+                logger.warning_once(
+                    "The loaded stable-ABI RMSNorm extension does not preserve "
+                    "DFlash per-layer batched weights. Falling back to the "
+                    "bitwise per-layer path; rebuild the vLLM stable extension "
+                    "to restore the grouped K-normalization fast path."
+                )
+
+        if not runtime_verified:
+            return self._normalize_context_k_per_layer(all_k)
+
+        grouped = torch.empty_like(all_k)
+        ops.rms_norm(
+            grouped,
+            all_k,
+            self._k_norm_weights,
+            self._rms_norm_eps,
+        )
+        return grouped
+
     def precompute_and_store_context_kv(
         self,
         context_states: torch.Tensor,
         context_positions: torch.Tensor,
-        context_slot_mapping: torch.Tensor | dict[str, torch.Tensor] | None = None,
+        context_slot_mapping: (
+            torch.Tensor | list[torch.Tensor | None] | dict[str, torch.Tensor] | None
+        ) = None,
     ) -> None:
         """Precompute K/V for context states write them into each layer's KV cache.
 
@@ -465,10 +802,15 @@ class DFlashQwen3Model(nn.Module):
         When context_slot_mapping is None (e.g. during dummy_run) only
         the computation runs, and no K/V is written to cache.
         """
-        if _skip_context_kv_precompute_enabled():
-            logger.warning("Skipping DFlash context KV precompute for debugging.")
-            return
+        all_k, all_v = self.compute_context_kv(context_states, context_positions)
+        self.store_context_kv(all_k, all_v, context_slot_mapping)
 
+    def compute_context_kv(
+        self,
+        context_states: torch.Tensor,
+        context_positions: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project context without modifying the KV cache."""
         if not hasattr(self, "_num_attn_layers"):
             logger.warning_once(
                 "DFlash buffer initialization was skipped. If dummy weights are not "
@@ -482,35 +824,8 @@ class DFlashQwen3Model(nn.Module):
         hd = self._head_dim
         nkv = self._num_kv_heads
 
-        # --- Fused KV projection (one GEMM for all layers) ---
-        normed_context_states = torch.empty_like(context_states)
-        ops.rms_norm(
-            normed_context_states,
-            context_states,
-            self._hidden_norm_weight,
-            self._rms_norm_eps,
-        )
-        all_kv_flat = F.linear(
-            normed_context_states, self._fused_kv_weight, self._fused_kv_bias
-        )
-        # Single contiguous copy that separates K/V and transposes to
-        # layer-major layout.  Result: [2, L, num_ctx, nkv, hd] contiguous.
-        # Indexing dim-0 gives contiguous [L, num_ctx, nkv, hd] for K and V.
-        all_kv = (
-            all_kv_flat.view(num_ctx, L, 2, nkv, hd).permute(2, 1, 0, 3, 4).contiguous()
-        )
-        all_k = all_kv[0]  # [L, num_ctx, nkv, hd], contiguous
-        all_v = all_kv[1]  # [L, num_ctx, nkv, hd], contiguous
-
-        # --- Per-layer RMSNorm K (3D: [num_ctx, nkv, hd] per layer) ---
-        all_k_normed = torch.empty_like(all_k)
-        for i in range(L):
-            ops.rms_norm(
-                all_k_normed[i],
-                all_k[i],
-                self._k_norm_weights[i],
-                self._rms_norm_eps,
-            )
+        all_k, all_v = self._project_context_kv(context_states, num_ctx, L, nkv, hd)
+        all_k_normed = self._normalize_context_k(all_k)
 
         # --- Fused RoPE across all layers ---
         # View as [L * num_ctx, kv] so RoPE sees one big batch (no copy).
@@ -529,150 +844,39 @@ class DFlashQwen3Model(nn.Module):
             self._rope_is_neox,
         )
 
+        all_k_final = all_k_flat.view(L, num_ctx, nkv, hd)
+        return all_k_final, all_v
+
+    def store_context_kv(
+        self,
+        all_k: torch.Tensor,
+        all_v: torch.Tensor,
+        context_slot_mapping: (
+            torch.Tensor | list[torch.Tensor | None] | dict[str, torch.Tensor] | None
+        ),
+    ) -> None:
+        """Write only the accepted, resident context slots."""
         if context_slot_mapping is None:
             return
-
-        # --- Per-layer cache insert ---
-        all_k_final = all_k_flat.view(L, num_ctx, nkv, hd)
-        debug_direct_refs: dict[
-            int, list[tuple[str, int, torch.Tensor, torch.Tensor]]
-        ] = {}
-        if _debug_context_kv_enabled() and not self._debug_context_kv_dumped:
-            sample_tokens = min(8, num_ctx)
-            debug_ranges: list[tuple[str, int, int]] = [("head", 0, sample_tokens)]
-            if num_ctx > sample_tokens:
-                tail_start = max(0, num_ctx - sample_tokens)
-                if tail_start > 0:
-                    debug_ranges.append(("tail", tail_start, num_ctx))
-
-            debug_cos_sin_cache = self._rope_cos_sin_cache
-            for layer_idx in sorted({0, L // 2, L - 1}):
-                attn_layer = self.layers[layer_idx].self_attn
-                layer_refs: list[tuple[str, int, torch.Tensor, torch.Tensor]] = []
-                for sample_name, sample_start, sample_end in debug_ranges:
-                    sample_len = sample_end - sample_start
-                    direct_kv = F.linear(
-                        normed_context_states[sample_start:sample_end],
-                        attn_layer.qkv_proj.weight[attn_layer.q_size :],
-                        (
-                            None
-                            if attn_layer.qkv_proj.bias is None
-                            else attn_layer.qkv_proj.bias[attn_layer.q_size :]
-                        ),
-                    )
-                    direct_k, direct_v = direct_kv.split([kv, kv], dim=-1)
-                    direct_k = direct_k.view(sample_len, nkv, hd).contiguous()
-                    direct_v = direct_v.view(sample_len, nkv, hd).contiguous()
-                    direct_k_norm = torch.empty_like(direct_k)
-                    ops.rms_norm(
-                        direct_k_norm,
-                        direct_k,
-                        attn_layer.k_norm.weight.data,
-                        self._rms_norm_eps,
-                    )
-                    direct_k_flat = direct_k_norm.view(sample_len, kv)
-                    if debug_cos_sin_cache.dtype != direct_k_flat.dtype:
-                        debug_cos_sin_cache = debug_cos_sin_cache.to(
-                            dtype=direct_k_flat.dtype
-                        )
-                    ops.rotary_embedding(
-                        context_positions[sample_start:sample_end],
-                        direct_k_flat,
-                        None,
-                        self._rope_head_size,
-                        debug_cos_sin_cache,
-                        self._rope_is_neox,
-                    )
-                    direct_k = direct_k_flat.view(sample_len, nkv, hd)
-                    layer_refs.append((sample_name, sample_start, direct_k, direct_v))
-
-                    fused_k_diff = (
-                        all_k_final[layer_idx, sample_start:sample_end] - direct_k
-                    ).abs()
-                    fused_v_diff = (
-                        all_v[layer_idx, sample_start:sample_end] - direct_v
-                    ).abs()
-                    logger.warning(
-                        "DFlash context KV fused-vs-direct layer=%d sample=%s "
-                        "start=%d tokens=%d k_max=%.6f k_mean=%.6f "
-                        "v_max=%.6f v_mean=%.6f",
-                        layer_idx,
-                        sample_name,
-                        sample_start,
-                        sample_len,
-                        float(fused_k_diff.max().item()),
-                        float(fused_k_diff.mean().item()),
-                        float(fused_v_diff.max().item()),
-                        float(fused_v_diff.mean().item()),
-                    )
-                debug_direct_refs[layer_idx] = layer_refs
-
-        for i in range(L):
+        per_layer = isinstance(context_slot_mapping, (list, tuple))
+        for i in range(self._num_attn_layers):
             attn = self._attn_layers[i]
-            layer_context_slot_mapping = context_slot_mapping
             if isinstance(context_slot_mapping, dict):
-                layer_context_slot_mapping = context_slot_mapping[attn.layer_name]
-            assert layer_context_slot_mapping is not None
-            kv_cache = attn.kv_cache
-            if isinstance(kv_cache, list):
-                kv_cache = kv_cache[0]
-            if _debug_sync_context_kv_enabled():
-                logger.warning(
-                    "DFlash context KV update layer=%s kv_cache_shape=%s "
-                    "slot_min=%s slot_max=%s num_ctx=%d",
-                    attn.layer_name,
-                    tuple(kv_cache.shape),
-                    int(layer_context_slot_mapping.min().item()),
-                    int(layer_context_slot_mapping.max().item()),
-                    num_ctx,
+                slot_mapping = context_slot_mapping[attn.layer_name]
+            else:
+                slot_mapping = (
+                    context_slot_mapping[i] if per_layer else context_slot_mapping
                 )
+            if slot_mapping is None:
+                continue  # dummy run: skip cache ops
+            kv_cache = attn.kv_cache
             attn.impl.do_kv_cache_update(
                 attn,
-                all_k_final[i],
+                all_k[i],
                 all_v[i],
                 kv_cache,
-                layer_context_slot_mapping,
+                slot_mapping,
             )
-            if (
-                i in debug_direct_refs
-                and _debug_context_kv_enabled()
-                and not self._debug_context_kv_dumped
-            ):
-                block_size = kv_cache.shape[2]
-                for (
-                    sample_name,
-                    sample_start,
-                    direct_k,
-                    direct_v,
-                ) in debug_direct_refs[i]:
-                    sample_len = direct_k.shape[0]
-                    sample_end = sample_start + sample_len
-                    slots = layer_context_slot_mapping[sample_start:sample_end].to(
-                        torch.long
-                    )
-                    block_idx = torch.div(slots, block_size, rounding_mode="floor")
-                    block_off = torch.remainder(slots, block_size)
-                    cache_k = kv_cache[block_idx, 0, block_off]
-                    cache_v = kv_cache[block_idx, 1, block_off]
-                    cache_k_diff = (cache_k - direct_k).abs()
-                    cache_v_diff = (cache_v - direct_v).abs()
-                    logger.warning(
-                        "DFlash context KV cache-readback layer=%d sample=%s "
-                        "start=%d tokens=%d k_max=%.6f k_mean=%.6f "
-                        "v_max=%.6f v_mean=%.6f",
-                        i,
-                        sample_name,
-                        sample_start,
-                        sample_len,
-                        float(cache_k_diff.max().item()),
-                        float(cache_k_diff.mean().item()),
-                        float(cache_v_diff.max().item()),
-                        float(cache_v_diff.mean().item()),
-                    )
-                if i == max(debug_direct_refs):
-                    self._debug_context_kv_dumped = True
-            if _debug_sync_context_kv_enabled():
-                torch.accelerator.synchronize(all_k_final.device)
 
     def forward(
         self,
@@ -686,44 +890,34 @@ class DFlashQwen3Model(nn.Module):
         hidden_states = input_embeds
 
         residual = None
-        layer_hidden_states: list[torch.Tensor] | None = None
-        should_dump_layer_hiddens = (
-            _dump_draft_layer_hiddens_enabled()
-            and not self._draft_layer_hiddens_dumped
-            and positions.shape[-1] == 17
-            and int(positions.max().item()) > 0
-        )
-        if should_dump_layer_hiddens:
-            layer_hidden_states = []
         for layer in self.layers:
             hidden_states, residual = layer(
                 positions=positions,
                 hidden_states=hidden_states,
                 residual=residual,
             )
-            if layer_hidden_states is not None:
-                layer_hidden_states.append(
-                    hidden_states.detach().to(torch.float16).cpu()
-                )
         hidden_states, _ = self.norm(hidden_states, residual)
-        if layer_hidden_states is not None:
-            dump_path = f"/tmp/dflash_draft_layers_pid{os.getpid()}.pt"
-            torch.save(
-                {
-                    "positions": positions.detach().cpu(),
-                    "input_embeds": input_embeds.detach().to(torch.float16).cpu(),
-                    "layer_hidden_states": layer_hidden_states,
-                    "final_hidden_states": hidden_states.detach()
-                    .to(torch.float16)
-                    .cpu(),
-                },
-                dump_path,
-            )
-            self._draft_layer_hiddens_dumped = True
-            logger.warning("Saved DFlash draft layer hiddens to %s", dump_path)
         return hidden_states
 
+    def _preprocess(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> Iterable[tuple[str, torch.Tensor]]:
+        tp_size = get_tensor_model_parallel_world_size()
+        tp_rank = get_tensor_model_parallel_rank()
+        for name, loaded_weight in weights:
+            if "attention_sink_bias" in name:
+                # Sink bias is per-head; shard it across TP ranks like the
+                # attention heads themselves.
+                heads_per_rank = loaded_weight.shape[0] // tp_size
+                loaded_weight = loaded_weight.narrow(
+                    0, tp_rank * heads_per_rank, heads_per_rank
+                )
+            yield name, loaded_weight
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # onecat's current AutoWeightsLoader predates stacked mapper metadata,
+        # so preserve the upstream naming contract while passing shard ids
+        # directly to the existing linear weight loaders.
         stacked_params_mapping = [
             (".qkv_proj", ".q_proj", "q"),
             (".qkv_proj", ".k_proj", "k"),
@@ -733,14 +927,11 @@ class DFlashQwen3Model(nn.Module):
         ]
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
-        for name, loaded_weight in weights:
-            if "midlayer." in name:
-                name = name.replace("midlayer.", "layers.0.")
-            # DFlash2 checkpoints carry conv + candidate-selector tensors the
-            # V1 drafter does not use (V2-only upgrade); skip them so a
-            # DFlash2 checkpoint drafts as DFlash1 (upstream PR #52816).
-            if ("_conv." in name or "candidate_selector" in name):
+        for name, loaded_weight in self._preprocess(weights):
+            mapped_name = self.hf_to_vllm_mapper._map_name(name)
+            if mapped_name is None:
                 continue
+            name = mapped_name
             if self.quant_config is not None and (
                 scale_name := self.quant_config.get_cache_scale(name)
             ):
@@ -761,8 +952,7 @@ class DFlashQwen3Model(nn.Module):
                     continue
                 name = name.replace(weight_name, param_name)
                 param = params_dict[name]
-                weight_loader = param.weight_loader
-                weight_loader(param, loaded_weight, shard_id)
+                param.weight_loader(param, loaded_weight, shard_id)
                 break
             else:
                 param = params_dict[name]
@@ -773,15 +963,19 @@ class DFlashQwen3Model(nn.Module):
 
 
 class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
+    model_cls = DFlashQwen3Model
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         nn.Module.__init__(self)
-        self.config = vllm_config.speculative_config.draft_model_config.hf_config
+        self._sampling_policy = vllm_config.speculative_config.sampling_policy
+        self.draft_model_config = vllm_config.speculative_config.draft_model_config
+        self.config = self.draft_model_config.hf_config
         if getattr(self.config, "draft_vocab_size", None) is None:
             self.config.draft_vocab_size = getattr(self.config, "vocab_size", None)
         target_layer_num = vllm_config.model_config.get_num_layers(
             vllm_config.parallel_config
         )
-        self.model = DFlashQwen3Model(
+        self.model = self.model_cls(
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "model"),
             start_layer_id=target_layer_num,
@@ -821,6 +1015,14 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
     ) -> torch.Tensor:
         return self.model(input_ids, positions, inputs_embeds)
 
+    def get_draft_kv_cache_layer_names(self) -> list[str]:
+        return [layer.self_attn.attn.layer_name for layer in self.model.layers]
+
+    def get_draft_attn_causal(self) -> list[bool]:
+        """Per-layer attention causality, aligned with
+        get_draft_kv_cache_layer_names."""
+        return [layer.self_attn.causal for layer in self.model.layers]
+
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
@@ -843,6 +1045,12 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         hidden_states: torch.Tensor,
         top_k: int,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Compatibility adapter for the retained V1 DDTree proposer.
+
+        MRV2 DFlash does not use this method. Keeping the adapter on the
+        official model avoids retaining the removed experimental flat-DFlash
+        implementation solely for DDTree payload construction.
+        """
         if self.draft_id_to_target_id is not None:
             return None
         return self.logits_processor.get_topk_tokens_and_logprobs(
@@ -855,12 +1063,43 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         self,
         context_states: torch.Tensor,
         context_positions: torch.Tensor,
-        context_slot_mapping: torch.Tensor | dict[str, torch.Tensor] | None = None,
+        context_slot_mapping: (
+            torch.Tensor | list[torch.Tensor | None] | dict[str, torch.Tensor] | None
+        ) = None,
     ) -> None:
         """Precompute projected + RoPE'd K/V and write to cache."""
         self.model.precompute_and_store_context_kv(
             context_states, context_positions, context_slot_mapping
         )
+
+    def get_aux_hidden_state_dtype(self) -> torch.dtype | None:
+        if (
+            not self._sampling_policy.compact_aux_hidden
+            or not self.model.use_aux_hidden_state
+        ):
+            return None
+        return _dflash_context_projection_dtype(self.model.fc)
+
+    def combine_aux_hidden_states(
+        self, aux_hidden_states: list[torch.Tensor]
+    ) -> torch.Tensor:
+        projection_dtype = self.get_aux_hidden_state_dtype()
+        if projection_dtype is not None:
+            # The projection already casts its concatenated input to this dtype.
+            # Copy/cast directly into the final buffer to avoid keeping a full
+            # FP32 concatenation alongside the FP16 projection input. The
+            # projection's arithmetic stays unchanged.
+            shape = (
+                *aux_hidden_states[0].shape[:-1],
+                sum(hidden.shape[-1] for hidden in aux_hidden_states),
+            )
+            combined = torch.empty(
+                shape, dtype=projection_dtype, device=aux_hidden_states[0].device
+            )
+            torch.cat(aux_hidden_states, dim=-1, out=combined)
+        else:
+            combined = torch.cat(aux_hidden_states, dim=-1)
+        return self.combine_hidden_states(combined)
 
     def combine_hidden_states(
         self,
@@ -871,12 +1110,20 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         needs_squeeze = hidden_states.dim() == 1
         if needs_squeeze:
             hidden_states = hidden_states.unsqueeze(0)
-        # Keep the auxiliary hidden-state projection on the same dtype as the
-        # DFlash FC weights. AWQ target paths may surface fp32 hidden states
-        # even when the draft projection is initialized in fp16.
-        fc_weight = getattr(self.model.fc, "weight", None)
-        if fc_weight is not None and hidden_states.dtype != fc_weight.dtype:
-            hidden_states = hidden_states.to(dtype=fc_weight.dtype)
+        expected = self.model.fc.input_size
+        if hidden_states.shape[-1] != expected:
+            raise ValueError(
+                f"DFlash drafter expects {expected} concatenated aux hidden "
+                f"features but received {hidden_states.shape[-1]}. This usually "
+                "means the draft model's target_layer_ids reference layers that "
+                "do not exist in the target model (incompatible draft/target pair)."
+            )
+        # AWQ target paths can surface fp32 auxiliary states even when the
+        # draft projection is initialized in fp16. Match the FC weight dtype
+        # before dispatching the linear kernel.
+        projection_dtype = _dflash_context_projection_dtype(self.model.fc)
+        if projection_dtype is not None and hidden_states.dtype != projection_dtype:
+            hidden_states = hidden_states.to(dtype=projection_dtype)
         result = self.model.fc(hidden_states)
         if needs_squeeze:
             result = result.squeeze(0)
@@ -888,7 +1135,9 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         includes_embed_tokens = False
         for name, loaded_weight in weights:
             assert "mask_hidden" not in name, (
-                "DFlash should use mask_token_id to embed the padding hidden state"
+                "DFlash embeds masked slots via mask_token_id (optionally "
+                "overridden by a mask_embedding.pt file); it should not ship a "
+                "mask_hidden weight."
             )
             if "t2d" in name:
                 continue
@@ -902,6 +1151,13 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
             model_weights[name] = loaded_weight
             process_eagle_weight(self, name)
 
+        # Route the separately-trained mask embedding (if shipped) through the
+        # standard weight loader alongside the rest of the draft weights.
+        mask_embedding = self._read_mask_embedding()
+        if mask_embedding is not None:
+            model_weights["model.mask_embedding"] = mask_embedding
+            self.model.has_separate_mask_embedding = True
+
         skip_substrs = []
         if not includes_draft_id_mapping:
             skip_substrs.append("draft_id_to_target_id")
@@ -909,10 +1165,65 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
             skip_substrs.append("embed_tokens")
         if not self.model.use_aux_hidden_state:
             skip_substrs.append("fc.")
+        if not self.model.has_separate_mask_embedding:
+            skip_substrs.append("mask_embedding")
         loader = AutoWeightsLoader(
             self,
             skip_prefixes=None,
             skip_substrs=skip_substrs,
         )
         loader.load_weights(model_weights.items())
+        # Missing draft weights are supplied by load_dflash_model's target
+        # sharing step. Drop their uninitialized placeholders before the
+        # generic post-loader prepares quantized/packed LM-head copies.
+        # A full TP1 vocabulary otherwise adds several GiB of transient state.
+        if not getattr(self, "has_own_embed_tokens", False):
+            del self.model.embed_tokens
+        if not getattr(self, "has_own_lm_head", False):
+            del self.lm_head
         self.model._build_fused_kv_buffers()
+
+    def _read_mask_embedding(self) -> torch.Tensor | None:
+        """Checks for an override mask embedding in `mask_embedding.pt` and returns it.
+
+        Some checkpoints ship a separately-trained mask embedding for the mask token,
+        which we use to overwrite the embedding for `mask_token_id`. This helper
+        checks for the file, loads the pytorch tensor, and returns the embedding to use.
+
+        Returns None if the override file is not present.
+        """
+        mask_token_id = self.model.mask_token_id
+        if mask_token_id is None:
+            return None
+
+        MASK_EMBEDDING_FILENAME = "mask_embedding.pt"
+        source = Path(getattr(self, "_gguf_model_path", self.draft_model_config.model))
+        if source.is_file() or source.is_dir():
+            directory = source.parent if source.is_file() else source
+            override = directory / MASK_EMBEDDING_FILENAME
+            data = override.read_bytes() if override.is_file() else None
+        else:
+            data = get_hf_file_bytes(
+                MASK_EMBEDDING_FILENAME,
+                self.draft_model_config.model,
+                self.draft_model_config.revision,
+            )
+        if data is None:
+            return None
+
+        state = torch.load(io.BytesIO(data), weights_only=True)
+        if isinstance(state, dict):
+            if state.get("mask_token_id", mask_token_id) != mask_token_id:
+                raise ValueError(
+                    f"{MASK_EMBEDDING_FILENAME} mask_token_id does not match "
+                    f"dflash_config.mask_token_id ({mask_token_id}). "
+                    f"Got {state.get('mask_token_id')}."
+                )
+            state = state["embedding"]
+
+        logger.info(
+            "Loaded DFlash mask embedding for mask_token_id %s from %s",
+            mask_token_id,
+            MASK_EMBEDDING_FILENAME,
+        )
+        return state.reshape(-1)

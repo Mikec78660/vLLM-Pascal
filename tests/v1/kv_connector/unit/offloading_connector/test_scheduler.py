@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Iterable
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -13,15 +14,22 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
 from tests.v1.kv_connector.unit.utils import EOS_TOKEN_ID
 from vllm.distributed.kv_events import BlockRemoved, BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+    GroupOffloadConfig,
     OffloadingConnectorScheduler,
+    RequestOffloadState,
+    SchedulerOffloadConfig,
 )
+from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
+    KVCacheConfig,
     KVCacheGroupSpec,
+    MambaSpec,
     SlidingWindowSpec,
 )
 from vllm.v1.kv_offload.base import (
+    GPULoadStoreSpec,
     OffloadingEvent,
     OffloadingManager,
     OffloadPolicy,
@@ -806,6 +814,329 @@ def test_request_level_policy_stores_all_blocks(request_runner, async_scheduling
 # ---------------------------------------------------------------------------
 
 
+def _make_exact_boundary_scheduler() -> OffloadingConnectorScheduler:
+    scheduler = object.__new__(OffloadingConnectorScheduler)
+    scheduler.config = SchedulerOffloadConfig(
+        kv_group_configs=(
+            GroupOffloadConfig(
+                group_idx=0,
+                gpu_block_size=16,
+                offloaded_block_size=16,
+                hash_block_size_factor=4,
+                sliding_window_size_in_blocks=None,
+            ),
+            GroupOffloadConfig(
+                group_idx=1,
+                gpu_block_size=16,
+                offloaded_block_size=16,
+                hash_block_size_factor=4,
+                sliding_window_size_in_blocks=1,
+                requires_exact_boundary_source=True,
+            ),
+        ),
+        block_size_factor=1,
+        num_workers=1,
+        offload_prompt_only=False,
+        num_kv_cache_groups=2,
+    )
+    scheduler._group_config_by_idx = {
+        group.group_idx: group for group in scheduler.config.kv_group_configs
+    }
+    scheduler.manager = MagicMock(spec=OffloadingManager)
+    scheduler.manager.prepare_store.side_effect = lambda keys, req_context: (
+        generate_store_output(keys)
+    )
+    request = MagicMock()
+    request.request_id = "req"
+    request.kv_transfer_params = None
+    request.block_hashes = [BlockHash(f"h{i}".encode()) for i in range(4)]
+    request.num_computed_tokens = 0
+    request.num_prompt_tokens = 16
+    request.num_tokens = 16
+    request.is_finished.return_value = False
+    req_context = ReqContext(req_id=request.request_id)
+    req_status = RequestOffloadState(
+        config=scheduler.config,
+        req=request,
+        req_context=req_context,
+        offloading_context=RequestOffloadingContext(),
+    )
+    req_status.update_offload_keys()
+    req_status.group_states[0].block_ids[:] = [11]
+    # This is the connector's stale append-only view of the Mamba table.
+    req_status.group_states[1].block_ids[:] = [21]
+
+    scheduler._req_status = {request.request_id: req_status}
+    scheduler._current_batch_load_jobs = {}
+    scheduler._current_batch_jobs_to_flush = set()
+    scheduler._blocks_being_loaded = set()
+    scheduler._job_counter = 0
+    scheduler._stale_job_threshold = 0
+    scheduler._jobs = {}
+    scheduler._block_id_to_pending_jobs = {}
+    return scheduler
+
+
+def _hybrid_align_spec(
+    *,
+    block_size_factor: int = 1,
+    retention_interval: int | None = None,
+    with_mamba: bool = True,
+) -> SimpleNamespace:
+    block_size = 16
+    groups = [
+        KVCacheGroupSpec(
+            ["full"],
+            FullAttentionSpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=1,
+                dtype=torch.float32,
+            ),
+        )
+    ]
+    if with_mamba:
+        groups.append(
+            KVCacheGroupSpec(
+                ["mamba"],
+                MambaSpec(
+                    block_size=block_size,
+                    shapes=((1, 1),),
+                    dtypes=(torch.float32,),
+                    mamba_cache_mode="align",
+                ),
+            )
+        )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=32, kv_cache_tensors=[], kv_cache_groups=groups
+    )
+    return SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(world_size=4),
+            cache_config=SimpleNamespace(
+                prefix_cache_retention_interval=retention_interval
+            ),
+        ),
+        kv_cache_config=kv_cache_config,
+        gpu_block_size=(block_size,) * len(groups),
+        block_size_factor=block_size_factor,
+        hash_block_size=block_size,
+        offload_prompt_only=False,
+    )
+
+
+def test_mamba_align_group_requires_exact_boundary_source():
+    config = SchedulerOffloadConfig.from_spec(_hybrid_align_spec())
+
+    assert not config.kv_group_configs[0].requires_exact_boundary_source
+    assert config.kv_group_configs[1].requires_exact_boundary_source
+
+
+@pytest.mark.parametrize("retention_interval", [0, 32])
+def test_sparse_retention_rejects_offloaded_block_size_factor(retention_interval):
+    # Sparse retention keeps Mamba states on the GPU block grid; boundary
+    # stores need offloaded-block alignment, so a factor above one would
+    # offload attention blocks without their Mamba state.
+    with pytest.raises(ValueError, match="block_size=32"):
+        SchedulerOffloadConfig.from_spec(
+            _hybrid_align_spec(
+                block_size_factor=2, retention_interval=retention_interval
+            )
+        )
+
+    # Factor one, dense retention, or no align Mamba group are all fine.
+    SchedulerOffloadConfig.from_spec(
+        _hybrid_align_spec(block_size_factor=1, retention_interval=retention_interval)
+    )
+    SchedulerOffloadConfig.from_spec(
+        _hybrid_align_spec(block_size_factor=2, retention_interval=None)
+    )
+    SchedulerOffloadConfig.from_spec(
+        _hybrid_align_spec(
+            block_size_factor=2,
+            retention_interval=retention_interval,
+            with_mamba=False,
+        )
+    )
+
+
+def _empty_store_output(**overrides):
+    output = SimpleNamespace(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=[], new_block_ids=[], resumed_req_ids=set()
+        ),
+        num_scheduled_tokens={},
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        boundary_state_offloads=None,
+    )
+    for name, value in overrides.items():
+        setattr(output, name, value)
+    return output
+
+
+def test_mamba_boundary_store_uses_exact_source_not_positional_mirror():
+    scheduler = _make_exact_boundary_scheduler()
+    output = _empty_store_output(
+        num_scheduled_tokens={"req": 16},
+        boundary_state_offloads={"req": [(1, 99, 16)]},
+    )
+
+    jobs = scheduler._build_boundary_state_store_jobs(output)
+
+    assert len(jobs) == 1
+    [job_id] = jobs
+    src_spec, _ = jobs[job_id].transfer_spec
+    assert isinstance(src_spec, GPULoadStoreSpec)
+    assert src_spec.block_ids.tolist() == [99]
+    assert src_spec.block_ids.tolist() != [21]
+    assert src_spec.group_sizes == [0, 1]
+    assert src_spec.block_indices == [0, 0]
+    assert scheduler._block_id_to_pending_jobs == {99: {job_id}}
+
+
+def test_normal_store_excludes_positional_mamba_align_source():
+    scheduler = _make_exact_boundary_scheduler()
+    output = _empty_store_output(
+        scheduled_new_reqs=[SimpleNamespace(req_id="req", block_ids=None)],
+        num_scheduled_tokens={"req": 16},
+    )
+
+    jobs = scheduler._build_store_jobs(output)
+
+    assert len(jobs) == 1
+    [job] = jobs.values()
+    src_spec, _ = job.transfer_spec
+    assert isinstance(src_spec, GPULoadStoreSpec)
+    assert src_spec.block_ids.tolist() == [11]
+    assert src_spec.group_sizes == [1, 0]
+    assert 21 not in src_spec.block_ids
+
+
+def test_mamba_boundary_store_flushes_before_source_block_reuse():
+    scheduler = _make_exact_boundary_scheduler()
+    first = _empty_store_output(
+        num_scheduled_tokens={"req": 16},
+        boundary_state_offloads={"req": [(1, 99, 16)]},
+    )
+    first_meta = scheduler.build_connector_meta(first)
+    [job_id] = first_meta.store_jobs
+
+    second = _empty_store_output(
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=["req"],
+            new_block_ids=[([12], [99])],
+            resumed_req_ids=set(),
+        ),
+        num_scheduled_tokens={"req": 0},
+    )
+    second_meta = scheduler.build_connector_meta(second)
+
+    assert second_meta.jobs_to_flush == {job_id}
+
+
+def test_mamba_boundary_store_retries_while_host_tier_is_busy():
+    # The core offers a boundary state once; with a few state slots per
+    # group the host tier can be fully pinned by in-flight transfers.
+    scheduler = _make_exact_boundary_scheduler()
+    scheduler.manager.prepare_store.side_effect = [None, None]
+    first = _empty_store_output(
+        num_scheduled_tokens={"req": 16},
+        boundary_state_offloads={"req": [(1, 99, 16)]},
+    )
+
+    assert scheduler.build_connector_meta(first).store_jobs == {}
+    req_status = scheduler._req_status["req"]
+    assert req_status.pending_boundary_offloads == [(1, 99, 16)]
+    assert scheduler._block_id_to_pending_jobs == {}
+    assert req_status.transfer_jobs == set()
+
+    # Still busy on a step where the request is not scheduled at all.
+    req_status.req.num_computed_tokens = 16
+    idle = _empty_store_output()
+    assert scheduler.build_connector_meta(idle).store_jobs == {}
+    assert req_status.pending_boundary_offloads == [(1, 99, 16)]
+
+    scheduler.manager.prepare_store.side_effect = lambda keys, req_context: (
+        generate_store_output(keys)
+    )
+    meta = scheduler.build_connector_meta(_empty_store_output())
+
+    [job_id] = meta.store_jobs
+    src_spec, _ = meta.store_jobs[job_id].transfer_spec
+    assert src_spec.block_ids.tolist() == [99]
+    assert src_spec.group_sizes == [0, 1]
+    assert scheduler._block_id_to_pending_jobs == {99: {job_id}}
+    assert req_status.pending_boundary_offloads == []
+    assert req_status.transfer_jobs == {job_id}
+    assert scheduler.manager.prepare_store.call_count == 3
+
+
+def test_mamba_boundary_reoffer_supersedes_pending_entry():
+    scheduler = _make_exact_boundary_scheduler()
+    scheduler.manager.prepare_store.side_effect = [None]
+    scheduler.build_connector_meta(
+        _empty_store_output(
+            num_scheduled_tokens={"req": 16},
+            boundary_state_offloads={"req": [(1, 99, 16)]},
+        )
+    )
+    scheduler.manager.prepare_store.side_effect = lambda keys, req_context: (
+        generate_store_output(keys)
+    )
+    scheduler._req_status["req"].req.num_computed_tokens = 16
+    meta = scheduler.build_connector_meta(
+        _empty_store_output(boundary_state_offloads={"req": [(1, 77, 16)]})
+    )
+
+    [job] = meta.store_jobs.values()
+    src_spec, _ = job.transfer_spec
+    assert src_spec.block_ids.tolist() == [77]
+    assert scheduler._req_status["req"].pending_boundary_offloads == []
+
+
+@pytest.mark.parametrize("how", ["preempted", "finished"])
+def test_pending_boundary_offloads_dropped_when_blocks_are_freed(how):
+    scheduler = _make_exact_boundary_scheduler()
+    scheduler.manager.prepare_store.side_effect = [None]
+    scheduler.build_connector_meta(
+        _empty_store_output(
+            num_scheduled_tokens={"req": 16},
+            boundary_state_offloads={"req": [(1, 99, 16)]},
+        )
+    )
+    req_status = scheduler._req_status["req"]
+    assert req_status.pending_boundary_offloads == [(1, 99, 16)]
+    scheduler.manager.prepare_store.side_effect = lambda keys, req_context: (
+        generate_store_output(keys)
+    )
+
+    if how == "preempted":
+        meta = scheduler.build_connector_meta(
+            _empty_store_output(preempted_req_ids={"req"})
+        )
+        assert meta.store_jobs == {}
+        assert req_status.pending_boundary_offloads == []
+    else:
+        req_status.req.is_finished.return_value = True
+        assert scheduler.request_finished(req_status.req) == (False, None)
+        assert "req" not in scheduler._req_status
+        assert req_status.pending_boundary_offloads == []
+    # The freed source block must never be read by a late store.
+    assert scheduler._block_id_to_pending_jobs == {}
+
+
+def test_pending_job_cleanup_deduplicates_block_ids():
+    """MTP lookahead may alias a physical block within one completed job."""
+    scheduler = object.__new__(OffloadingConnectorScheduler)
+    scheduler._block_id_to_pending_jobs = {7: {42}}
+
+    scheduler._remove_pending_job(42, [7, 7])
+
+    assert scheduler._block_id_to_pending_jobs == {}
+
+
 def test_loads_do_not_populate_fence_index(request_runner):
     """Loads don't populate _block_id_to_pending_jobs (protected by
     delay_free_blocks while in flight)."""
@@ -960,8 +1291,8 @@ def test_max_offload_tokens_validation(request_runner, async_scheduling: bool):
             token_ids=[0] * offloaded_block_size * 3,
             kv_transfer_params={"max_offload_tokens": max_offload_tokens},
         )
-        r.manager.prepare_store.side_effect = (
-            lambda keys, req_context: generate_store_output(keys)
+        r.manager.prepare_store.side_effect = lambda keys, req_context: (
+            generate_store_output(keys)
         )
 
     # With sync scheduling, the connector flushes completed stores when the
@@ -1059,8 +1390,8 @@ def test_offload_prompt_only(request_runner, async_scheduling: bool):
         extra_config_overrides={"offload_prompt_only": True},
     )
 
-    runner.manager.prepare_store.side_effect = (
-        lambda keys, req_context: generate_store_output(keys)
+    runner.manager.prepare_store.side_effect = lambda keys, req_context: (
+        generate_store_output(keys)
     )
 
     runner.new_request(token_ids=[0] * offloaded_block_size * num_prompt_blocks)
@@ -1305,3 +1636,333 @@ def test_swa_alignment_skip(request_runner, async_scheduling: bool):
             (1, 7),
         ),
     )
+
+
+def _make_scratch_scheduler(*, full_attention_only=False, eagle=False):
+    from tests.v1.kv_connector.unit.offloading_connector.utils import MockOffloadingSpec
+    from vllm.v1.kv_cache_interface import CircularBufferSpec
+
+    kv_config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["full"],
+                FullAttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+                ),
+            ),
+            KVCacheGroupSpec(
+                ["ring"],
+                CircularBufferSpec(
+                    block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32
+                ),
+            ),
+            KVCacheGroupSpec(
+                ["mamba"],
+                MambaSpec(
+                    block_size=16,
+                    shapes=((1, 1),),
+                    dtypes=(torch.float32,),
+                    mamba_cache_mode="align",
+                )
+                if not full_attention_only
+                else FullAttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+                ),
+            ),
+        ],
+    )
+    config = MagicMock()
+    config.parallel_config.decode_context_parallel_size = 1
+    config.parallel_config.prefill_context_parallel_size = 1
+    config.parallel_config.world_size = 1
+    config.cache_config.enable_prefix_caching = True
+    config.cache_config.block_size = 16
+    config.cache_config.hash_block_size = None
+    config.kv_transfer_config.kv_connector_extra_config = {"offload_prompt_only": False}
+    config.speculative_config = (
+        SimpleNamespace(use_eagle_kv_cache=lambda: True) if eagle else None
+    )
+    spec = MockOffloadingSpec(config, kv_config)
+    scheduler = OffloadingConnectorScheduler(spec)
+    scheduler.manager.prepare_store.side_effect = lambda keys, ctx: (
+        generate_store_output(keys)
+    )
+    req = MagicMock()
+    req.request_id = "scratch"
+    req.skip_reading_prefix_cache = False
+    req.kv_transfer_params = None
+    req.block_hashes = [BlockHash(f"s{i}".encode()) for i in range(4)]
+    req.num_computed_tokens = 0
+    req.num_prompt_tokens = req.num_tokens = 16
+    req.shared_prefix_boundary = 0
+    req.is_finished.return_value = False
+    scheduler.on_new_request(req)
+    state = scheduler._req_status[req.request_id]
+    state.update_offload_keys()
+    state.update_block_id_groups(([11], [31], [21]))
+    return scheduler, req, spec
+
+
+def test_scratch_group_config_and_keys_preserve_original_indices():
+    scheduler, req, spec = _make_scratch_scheduler()
+    assert spec.gpu_block_size == (16, 4, 16)
+    assert [g.group_idx for g in scheduler.config.kv_group_configs] == [0, 2]
+    assert scheduler._lookup_groups == (0, 2)
+    state = scheduler._req_status[req.request_id]
+    assert len(state.group_states) == 3
+    assert state.group_states[1].offload_keys == []
+    assert len(state.group_states[2].offload_keys) == 1
+    assert scheduler.config.kv_group_configs[1].requires_exact_boundary_source
+
+
+def test_scratch_group_normal_store_keeps_full_worker_layout():
+    scheduler, req, _ = _make_scratch_scheduler()
+    jobs = scheduler._build_store_jobs(
+        _empty_store_output(
+            scheduled_new_reqs=[SimpleNamespace(req_id=req.request_id, block_ids=None)],
+            num_scheduled_tokens={req.request_id: 16},
+        )
+    )
+    [job] = jobs.values()
+    src, _ = job.transfer_spec
+    assert src.block_ids.tolist() == [11]
+    assert src.group_sizes == [1, 0, 0]
+    assert src.block_indices == [0, 0, 0]
+
+
+def test_scratch_group_boundary_store_keeps_source_and_fence():
+    scheduler, req, _ = _make_scratch_scheduler()
+    jobs = scheduler._build_boundary_state_store_jobs(
+        _empty_store_output(
+            num_scheduled_tokens={req.request_id: 16},
+            boundary_state_offloads={req.request_id: [(2, 99, 16)]},
+        )
+    )
+    [(job_id, job)] = jobs.items()
+    src, _ = job.transfer_spec
+    assert src.block_ids.tolist() == [99]
+    assert src.group_sizes == [0, 0, 1]
+    assert src.block_indices == [0, 0, 0]
+    assert scheduler._block_id_to_pending_jobs == {99: {job_id}}
+
+
+def test_scratch_group_load_keeps_full_worker_layout():
+    scheduler, req, _ = _make_scratch_scheduler()
+    blocks = SimpleNamespace(
+        blocks=tuple(
+            [SimpleNamespace(block_id=i, is_null=False, block_hash=None)]
+            for i in (11, 31, 21)
+        )
+    )
+    scheduler.update_state_after_alloc(req, blocks, 16)
+    [job] = scheduler._current_batch_load_jobs.values()
+    _, dst = job.transfer_spec
+    assert dst.block_ids.tolist() == [11, 21]
+    assert dst.group_sizes == [1, 0, 1]
+    assert dst.block_indices == [0, 0, 0]
+
+
+def test_scratch_group_lookup_and_touch_skip_ring():
+    scheduler, req, _ = _make_scratch_scheduler()
+    req.num_tokens = 17
+    scheduler.manager.lookup.return_value = True
+    state = scheduler._req_status[req.request_id]
+    assert scheduler._lookup(state) == 16
+    scheduler._touch(state)
+    assert not state.group_states[1].offload_keys
+    state.advance_stored_idx(16)
+    state.update_num_hit_blocks(16)
+    assert state.group_states[1].num_hit_blocks == 0
+    assert state.group_states[2].num_hit_blocks == 1
+
+
+@pytest.mark.parametrize("resolved_hash", [4, 16])
+def test_scratch_group_explicit_offload_block_size(monkeypatch, resolved_hash):
+    from tests.v1.kv_connector.unit.offloading_connector.utils import MockOffloadingSpec
+
+    _, _, original = _make_scratch_scheduler()
+    config = original.vllm_config
+    config.kv_transfer_config.kv_connector_extra_config["block_size"] = 32
+    # Exercise the offload contract independently of core hash-size policy.
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.base.resolve_kv_cache_block_sizes",
+        lambda *_: (16, resolved_hash),
+    )
+    spec = MockOffloadingSpec(config, original.kv_cache_config)
+    assert spec.block_size_factor == 2
+    assert spec.gpu_block_size == (16, 4, 16)
+
+
+def test_cacheable_misalignment_still_rejected(monkeypatch):
+    from tests.v1.kv_connector.unit.offloading_connector.utils import MockOffloadingSpec
+
+    _, _, original = _make_scratch_scheduler()
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.base.resolve_kv_cache_block_sizes", lambda *_: (32, 32)
+    )
+    with pytest.raises(AssertionError, match="not divisible"):
+        MockOffloadingSpec(original.vllm_config, original.kv_cache_config)
+
+
+@pytest.mark.parametrize("blocked_group", [0, 2])
+def test_grouped_deferred_store_preserves_scheduler_retry(blocked_group):
+    from vllm.v1.kv_offload.base import make_offload_key
+    from vllm.v1.kv_offload.cpu.manager import (
+        CPUOffloadingManager,
+        GroupedCPUOffloadingManager,
+    )
+
+    scheduler, req, _ = _make_scratch_scheduler(full_attention_only=True)
+    manager = GroupedCPUOffloadingManager({g: CPUOffloadingManager(1) for g in (0, 2)})
+    scheduler.manager = manager
+    state = scheduler._req_status[req.request_id]
+    ctx = state.req_context
+    pinned = make_offload_key(b"pinned", blocked_group)
+    manager.prepare_store([pinned], ctx)
+    manager.complete_store([pinned], ctx)
+    manager.prepare_load([pinned], ctx)
+    output = _empty_store_output(
+        scheduled_new_reqs=[SimpleNamespace(req_id=req.request_id, block_ids=None)],
+        num_scheduled_tokens={req.request_id: 16},
+    )
+    assert scheduler._build_store_jobs(output) == {}
+    assert all(s.next_stored_block_idx == 0 for s in state.group_states)
+    manager.complete_load([pinned], ctx)
+    [job] = scheduler._build_store_jobs(output).values()
+    src, _ = job.transfer_spec
+    assert src.block_ids.tolist() == [11, 21]
+    assert src.group_sizes == [1, 0, 1]
+    assert [state.group_states[g].next_stored_block_idx for g in (0, 2)] == [1, 1]
+
+
+def test_external_junction_is_recorded_when_sparse_group_misses():
+    """A longer full-attention hit than the Mamba group's in the external
+    tier is a shared-prefix junction; record it on the request so the state
+    gets materialized, kept and stored (Codex P1 on 3ebe71d389)."""
+    scheduler, req, _ = _make_scratch_scheduler()
+    req.block_hashes = [BlockHash(f"s{i}".encode()) for i in range(12)]
+    req.num_prompt_tokens = req.num_tokens = 48
+    state = scheduler._req_status[req.request_id]
+    state.update_offload_keys()
+    full_keys = set(state.group_states[0].offload_keys[:2])
+    # Full attention: first two blocks stored; Mamba: nothing stored.
+    scheduler.manager.lookup.side_effect = lambda key, ctx: key in full_keys
+
+    num_hit, _ = scheduler.get_num_new_matched_tokens(req, 0)
+
+    assert num_hit == 0
+    assert state.external_full_attention_hit_tokens == 32
+    assert req.shared_prefix_boundary == 32
+
+    # A complete hit (Mamba state present at block 2) is not a junction.
+    req.shared_prefix_boundary = 0
+    mamba_key = state.group_states[2].offload_keys[1]
+    scheduler.manager.lookup.side_effect = lambda key, ctx: (
+        key in full_keys or key == mamba_key
+    )
+    num_hit, _ = scheduler.get_num_new_matched_tokens(req, 0)
+    assert num_hit == 32
+    assert req.shared_prefix_boundary == 0
+
+
+@pytest.mark.parametrize("eagle", [False, True])
+@pytest.mark.parametrize("num_tokens", [47, 48, 49])
+def test_eagle_external_hit_ends_on_gpu_replay_boundary(eagle, num_tokens):
+    """With EAGLE/MTP, a GPU hit on an align Mamba group ends one page before
+    the last matched page, where sparse retention keeps the state. The external
+    hit must end there too, or the restored state is not reusable on the GPU
+    and every later request with this prefix reloads it from the CPU tier."""
+    scheduler, req, _ = _make_scratch_scheduler(eagle=eagle)
+    req.block_hashes = [BlockHash(f"s{i}".encode()) for i in range(num_tokens // 4)]
+    req.num_prompt_tokens = req.num_tokens = num_tokens
+    state = scheduler._req_status[req.request_id]
+    state.update_offload_keys()
+    scheduler.manager.lookup.side_effect = lambda key, ctx: True
+
+    num_hit, load_async = scheduler.get_num_new_matched_tokens(req, 0)
+
+    last_page = (num_tokens - 1) // 16 * 16
+    expected = last_page - 16 if eagle else last_page
+    assert num_hit == expected
+    assert load_async == (expected > 0)
+    assert req.shared_prefix_boundary == 0  # a complete hit is no junction
+    # The same page the GPU retains for this prompt (replay boundary).
+    if eagle:
+        boundaries = KVCacheCoordinator.get_replay_boundaries(
+            SimpleNamespace(eagle_group_ids={0}),
+            SimpleNamespace(num_tokens=num_tokens),
+            16,
+        )
+        assert expected in boundaries
+
+
+@pytest.mark.parametrize("eagle", [False, True])
+def test_eagle_external_state_one_page_before_partial_reach(eagle):
+    """A sibling that shares only part of the stored prompt: full attention
+    reaches 48 tokens, Mamba states exist at 32 and 48. With EAGLE/MTP the GPU
+    could use only the state at 32, so the external hit ends there and no
+    junction is recorded."""
+    scheduler, req, _ = _make_scratch_scheduler(eagle=eagle)
+    req.block_hashes = [BlockHash(f"s{i}".encode()) for i in range(20)]
+    req.num_prompt_tokens = req.num_tokens = 80
+    state = scheduler._req_status[req.request_id]
+    state.update_offload_keys()
+    stored = set(state.group_states[0].offload_keys[:3])
+    stored |= set(state.group_states[1].offload_keys)
+    stored |= set(state.group_states[2].offload_keys[1:3])
+    scheduler.manager.lookup.side_effect = lambda key, ctx: key in stored
+
+    num_hit, _ = scheduler.get_num_new_matched_tokens(req, 0)
+
+    assert num_hit == (32 if eagle else 48)
+    assert state.external_full_attention_hit_tokens == 48
+    assert req.shared_prefix_boundary == 0
+
+
+def test_eagle_external_junction_one_page_before_reach():
+    """The junction is recorded where an EAGLE/MTP GPU hit can use its state:
+    one page before the full-attention reach (32 tokens -> 16)."""
+    scheduler, req, _ = _make_scratch_scheduler(eagle=True)
+    req.block_hashes = [BlockHash(f"s{i}".encode()) for i in range(12)]
+    req.num_prompt_tokens = req.num_tokens = 48
+    state = scheduler._req_status[req.request_id]
+    state.update_offload_keys()
+    full_keys = set(state.group_states[0].offload_keys[:2])
+    scheduler.manager.lookup.side_effect = lambda key, ctx: key in full_keys
+
+    num_hit, _ = scheduler.get_num_new_matched_tokens(req, 0)
+
+    assert num_hit == 0
+    assert state.external_full_attention_hit_tokens == 32
+    assert req.shared_prefix_boundary == 16
+
+
+def test_external_junction_not_recorded_without_sparse_groups():
+    scheduler, req, _ = _make_scratch_scheduler(full_attention_only=True)
+    req.block_hashes = [BlockHash(f"s{i}".encode()) for i in range(8)]
+    req.num_prompt_tokens = req.num_tokens = 32
+    state = scheduler._req_status[req.request_id]
+    state.update_offload_keys()
+    first = set(state.group_states[0].offload_keys[:1])
+    scheduler.manager.lookup.side_effect = lambda key, ctx: key in first
+    num_hit, _ = scheduler.get_num_new_matched_tokens(req, 0)
+    assert num_hit == 0
+    assert req.shared_prefix_boundary == 0
+
+
+def test_review_skip_reading_prefix_cache_ignores_cpu_hit():
+    scheduler, req, _ = _make_scratch_scheduler()
+    req.block_hashes = [BlockHash(f"s{i}".encode()) for i in range(12)]
+    req.num_prompt_tokens = req.num_tokens = 48
+    state = scheduler._req_status[req.request_id]
+    state.update_offload_keys()
+    scheduler.manager.lookup.side_effect = lambda key, ctx: True
+    num_hit, load_async = scheduler.get_num_new_matched_tokens(req, 0)
+    assert num_hit > 0 and load_async  # CPU tier would serve this prompt
+    req.skip_reading_prefix_cache = True
+    scheduler.manager.lookup.reset_mock()
+    num_hit, load_async = scheduler.get_num_new_matched_tokens(req, 0)
+    assert (num_hit, load_async) == (0, False)
+    assert not scheduler.manager.lookup.called

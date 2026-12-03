@@ -46,11 +46,24 @@ def register_vllm_serve_api_routers(app: FastAPI):
 
     attach_cache_router(app)
 
+    from vllm.entrypoints.serve.sm70.api_router import (
+        attach_router as attach_sm70_router,
+    )
+
+    attach_sm70_router(app)
+
     from vllm.entrypoints.serve.tokenize.api_router import (
         attach_router as attach_tokenize_router,
     )
 
     attach_tokenize_router(app)
+
+    if envs.VLLM_SERVER_DEV_MODE:
+        from vllm.entrypoints.serve.toolparser.api_router import (
+            attach_router as attach_toolparser_router,
+        )
+
+        attach_toolparser_router(app)
 
     from .instrumentator import register_instrumentator_api_routers
 

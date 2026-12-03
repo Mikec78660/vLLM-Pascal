@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
     from vllm.platforms.interface import DeviceCapability
     from vllm.v1.attention.backends.utils import KVCacheLayoutType
-    from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, KVQuantMode
 
 from vllm.v1.kv_cache_interface import get_kv_quant_mode
 
@@ -69,6 +69,16 @@ class AttentionBackend(ABC):
     @staticmethod
     def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
         return [MultipleOf(1)]
+
+    @staticmethod
+    def get_hybrid_block_multiple() -> int | None:
+        """Block multiple a hybrid ``align`` prefix grid needs, if any.
+
+        A backend that later resizes attention blocks per cache group (e.g. to
+        share one physical page with a draft cache of another dtype) returns
+        the multiple that keeps every resized group on the Mamba grid.
+        """
+        return None
 
     @staticmethod
     @abstractmethod
@@ -388,6 +398,14 @@ class CommonAttentionMetadata:
 
     causal: bool = True
 
+    cudagraph_graph_variant: int | None = None
+    """Optional semantic variant for CUDA graph capture dummy runs."""
+
+    is_dummy_batch: bool = False
+    """A profile/capture batch has no real cache writes. Under DCP a PAD slot
+    can also mean a different rank owns the token, so side caches need this
+    explicit flag instead of inferring dummy state from the slot mapping."""
+
     # Needed by FastPrefillAttentionBuilder
     logits_indices_padded: torch.Tensor | None = None
     num_logits_indices: int | None = None
@@ -416,9 +434,18 @@ class CommonAttentionMetadata:
     decode rows (assumes every draft was accepted). Not safe for kernels
     that need exact per-row context lengths on decode rows."""
 
+    prefix_anchor_lens: torch.Tensor | None = None
+    """(batch_size,) per-request prefix length (prompt token count) for
+    prefix-anchored sliding-window attention. Tokens with logical index below
+    this stay globally visible; later (generated) tokens additionally see a
+    fixed sliding window. None disables the mechanism. The attention backend
+    copies this into its own persistent buffer and reads the window size from
+    the cache group's ``PrefixAnchoredSWASpec``."""
+
     # WARNING: Deprecated fields. Will be removed in a future release (v0.15.0)
     _seq_lens_cpu: torch.Tensor | None = None
     _num_computed_tokens_cpu: torch.Tensor | None = None
+    _block_table_cpu: np.ndarray | None = None
 
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None
@@ -515,7 +542,9 @@ class CommonAttentionMetadata:
             max_seq_len=self.max_seq_len,
             block_table_tensor=self.block_table_tensor[:num_actual_reqs],
             slot_mapping=self.slot_mapping[:num_actual_tokens],
+            is_dummy_batch=self.is_dummy_batch,
             causal=self.causal,
+            cudagraph_graph_variant=self.cudagraph_graph_variant,
             logits_indices_padded=self.logits_indices_padded,
             num_logits_indices=self.num_logits_indices,
             encoder_seq_lens=maybe_slice_reqs(self.encoder_seq_lens),
@@ -523,6 +552,7 @@ class CommonAttentionMetadata:
             dcp_local_seq_lens=maybe_slice_reqs(self.dcp_local_seq_lens),
             dcp_local_seq_lens_cpu=maybe_slice_reqs(self.dcp_local_seq_lens_cpu),
             is_prefilling=maybe_slice_reqs(self.is_prefilling),
+            prefix_anchor_lens=maybe_slice_reqs(self.prefix_anchor_lens),
         )
 
 
@@ -557,6 +587,27 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
     # Does this backend/builder support updating the block table in existing
     # metadata
     supports_update_block_table: bool = False
+    requires_block_table_width: ClassVar[bool] = False
+    # Whether this builder consumes scheduler-level physical block IDs rather
+    # than the cache group's virtual kernel-block IDs. Compressed-cache builders
+    # that set this retain the original logical/storage block geometry.
+    uses_physical_block_table: ClassVar[bool] = False
+
+    accepts_speculative_state_metadata: bool = False
+    """Consume accepted counts and draft counts from a hybrid model state."""
+
+    def get_model_state_kwargs(self, metadata: Any, num_reqs: int) -> dict[str, Any]:
+        """Backend-owned inputs at the existing model-state metadata boundary."""
+        if not self.accepts_speculative_state_metadata:
+            return {}
+        return {
+            "num_accepted_tokens": None
+            if metadata.num_accepted_tokens is None
+            else metadata.num_accepted_tokens[:num_reqs],
+            "num_decode_draft_tokens_cpu": None
+            if metadata.num_decode_draft_tokens_cpu is None
+            else metadata.num_decode_draft_tokens_cpu[:num_reqs],
+        }
 
     @abstractmethod
     def __init__(
@@ -722,6 +773,15 @@ class AttentionImplBase(ABC, Generic[T]):
     standard AttentionImpl and MLAAttentionImpl. Does not define a forward
     method - subclasses define their own forward interfaces.
     """
+
+    def configure_kv_cache_workspace(
+        self, vllm_config: "VllmConfig", kv_cache_spec: "KVCacheSpec"
+    ) -> None:
+        """Bind optional workspace bounds before profiling and KV allocation.
+
+        Backends without a page-dependent workspace need no preparation.
+        """
+        return None
 
     # Required attributes that all impls should have
     num_heads: int

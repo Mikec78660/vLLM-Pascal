@@ -64,12 +64,19 @@ from torch.utils._python_dispatch import TorchDispatchMode
 import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
-from vllm import _sm70_ops as sm70_ops
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     init_fp8_linear_kernel,
+    init_sm70_fp8_linear_kernel,
+)
+from vllm.model_executor.kernels.linear.qpn import fp8 as _workspace_compat
+from vllm.model_executor.kernels.linear.qpn.fp8 import (
+    TurboMindFp8LinearKernel,
+)
+from vllm.model_executor.kernels.linear.qpn.fp8_block import (
+    QPN8Fp8BlockScaledMMLinearKernel,
 )
 from vllm.model_executor.kernels.linear.scaled_mm import (
     CutlassFP8ScaledMMLinearKernel,
@@ -154,57 +161,14 @@ ACTIVATION_SCHEMES = ["static", "dynamic"]
 
 logger = init_logger(__name__)
 
-_SM70_FP8_PREFILL_DENSE_MIN_M = 3920
-_SM70_FP8_PREFILL_DENSE_SHAPES = {
-    "gate_up_proj": (5120, 8704),
-    "down_proj": (4352, 5120),
-    "out_proj": (1536, 5120),
-    "o_proj": (1536, 5120),
-}
-_SM70_FP8_PREFILL_DENSE_WORKSPACE_ELEMENTS = max(
-    k * n for k, n in _SM70_FP8_PREFILL_DENSE_SHAPES.values()
-)
-_SM70_FP8_PREFILL_DENSE_WORKSPACE_BYTES = (
-    _SM70_FP8_PREFILL_DENSE_WORKSPACE_ELEMENTS * torch.float16.itemsize
-)
-# Layers retain only data_ptr(), so this cache owns each allocation's lifetime.
-_sm70_fp8_prefill_dense_workspaces: dict[tuple[int, torch.dtype], torch.Tensor] = {}
 
+def _block32():
+    """The 32 x 32 block-FP8 route (platform-owned module, imported lazily)."""
+    from vllm.model_executor.layers.quantization.utils import (
+        sm70_fp8_block32 as block32,
+    )
 
-def _is_sm70_fp8_prefill_exact_dense_layer(layer: torch.nn.Module) -> bool:
-    if getattr(layer, "tp_size", 1) != 4:
-        return False
-    suffix = getattr(layer, "prefix", "").rsplit(".", 1)[-1]
-    expected = _SM70_FP8_PREFILL_DENSE_SHAPES.get(suffix)
-    if expected is None:
-        return False
-    return tuple(layer.weight.shape) == expected
-
-
-def _get_sm70_fp8_prefill_exact_dense_workspace(
-    weight: torch.Tensor,
-) -> torch.Tensor | None:
-    device_index = weight.device.index
-    if device_index is None:
-        device_index = torch.accelerator.current_device_index()
-    cache_key = (device_index, torch.float16)
-    workspace = _sm70_fp8_prefill_dense_workspaces.get(cache_key)
-    if workspace is not None:
-        return workspace
-    try:
-        workspace = torch.empty(
-            (_SM70_FP8_PREFILL_DENSE_WORKSPACE_ELEMENTS,),
-            dtype=torch.float16,
-            device=weight.device,
-        )
-    except torch.OutOfMemoryError:
-        logger.warning_once(
-            "Insufficient memory for the bounded SM70 FP8 prefill workspace; "
-            "falling back to TurboMind FP8."
-        )
-        return None
-    _sm70_fp8_prefill_dense_workspaces[cache_key] = workspace
-    return workspace
+    return block32
 
 
 class Fp8Config(QuantizationConfig):
@@ -216,10 +180,13 @@ class Fp8Config(QuantizationConfig):
         activation_scheme: str = "dynamic",
         ignored_layers: list[str] | None = None,
         weight_block_size: list[int] | None = None,
+        store_dtype: str | None = None,
     ) -> None:
         super().__init__()
 
         self.is_checkpoint_fp8_serialized = is_checkpoint_fp8_serialized
+        self.store_dtype = store_dtype
+        self.ignored_layers_match_mode = "exact"
 
         if activation_scheme not in ACTIVATION_SCHEMES:
             raise ValueError(f"Unsupported activation scheme {activation_scheme}")
@@ -260,14 +227,16 @@ class Fp8Config(QuantizationConfig):
         cap = current_platform.get_device_capability()
         if current_platform.is_cuda() and cap is not None and cap[0] == 6:
             return 60
+        if QPN8Fp8BlockScaledMMLinearKernel.is_supported()[0]:
+            return 70
         if (
             current_platform.is_cuda()
             and current_platform.has_device_capability(70)
             and not current_platform.has_device_capability(75)
             and (
-                envs.VLLM_SM70_FP8_DEQUANT_FALLBACK
+                sm70_tm.format_option("fp8", "dequant_fallback")
                 or sm70_tm.forces_marlin()
-                or sm70_tm.use_turbomind(envs.VLLM_SM70_FP8_TURBOMIND)
+                or sm70_tm.format_enabled("fp8")
             )
         ):
             return 70
@@ -288,6 +257,7 @@ class Fp8Config(QuantizationConfig):
         activation_scheme = cls.get_from_keys(config, ["activation_scheme"])
         ignored_layers = cls.get_from_keys_or(config, ["ignored_layers"], None)
         weight_block_size = cls.get_from_keys_or(config, ["weight_block_size"], None)
+        store_dtype = cls.get_from_keys_or(config, ["store_dtype"], None)
         if not ignored_layers:
             ignored_layers = cls.get_from_keys_or(
                 config, ["modules_to_not_convert"], None
@@ -297,6 +267,7 @@ class Fp8Config(QuantizationConfig):
             activation_scheme=activation_scheme,
             ignored_layers=ignored_layers,
             weight_block_size=weight_block_size,
+            store_dtype=store_dtype,
         )
 
     def get_quant_method(
@@ -307,6 +278,7 @@ class Fp8Config(QuantizationConfig):
                 prefix=prefix,
                 ignored_layers=self.ignored_layers,
                 fused_mapping=self.packed_modules_mapping,
+                match_mode=self.ignored_layers_match_mode,
             ):
                 return UnquantizedLinearMethod()
             if not self.is_checkpoint_fp8_serialized:
@@ -324,15 +296,22 @@ class Fp8Config(QuantizationConfig):
                 prefix=prefix,
                 ignored_layers=self.ignored_layers,
                 fused_mapping=self.packed_modules_mapping,
+                match_mode=self.ignored_layers_match_mode,
             ):
                 return UnquantizedFusedMoEMethod(layer.moe_config)
+            if self.store_dtype == "mxfp4":
+                from vllm.model_executor.layers.quantization.mxfp4 import (
+                    make_deepseek_v4_mxfp4_moe_method,
+                )
+
+                return make_deepseek_v4_mxfp4_moe_method(layer.moe_config)
             if (
                 self.is_checkpoint_fp8_serialized
                 and current_platform.is_cuda()
                 and current_platform.has_device_capability(70)
                 and not current_platform.has_device_capability(75)
-                and envs.VLLM_SM70_FP8_MOE_DEQUANT_FALLBACK
-                and not sm70_tm.use_turbomind(envs.VLLM_SM70_FP8_TURBOMIND)
+                and sm70_tm.format_option("fp8", "moe_dequant_fallback")
+                and not sm70_tm.format_enabled("fp8")
                 and not sm70_tm.forces_marlin()
             ):
                 return Fp8MoEMethod(self, layer)
@@ -341,7 +320,7 @@ class Fp8Config(QuantizationConfig):
                 and current_platform.is_cuda()
                 and current_platform.has_device_capability(70)
                 and not current_platform.has_device_capability(75)
-                and sm70_tm.use_turbomind(envs.VLLM_SM70_FP8_TURBOMIND)
+                and sm70_tm.format_enabled("fp8")
             ):
                 from vllm.model_executor.layers.quantization.fp8_sm70_moe import (
                     Fp8SM70MoEMethod,
@@ -450,22 +429,32 @@ class Fp8LinearMethod(LinearMethodBase):
             )
             or (_cap is not None and _cap[0] == 6)
         )
+        self.sm70_policy = get_current_vllm_config().kernel_config.sm70_fp8
+        if self._sm70_without_fp8_hw:
+            self.sm70_policy.resolve()
         # Pascal (CC 6.x): always dequant-fallback. The TurboMind W8A16 CUDA
         # kernels are built for sm_70+ only, so they must never be selected here.
         _is_pascal = _cap is not None and _cap[0] == 6
         self.use_sm70_dequant_fallback = (
             self._sm70_without_fp8_hw
-            and envs.VLLM_SM70_FP8_DEQUANT_FALLBACK
-            and (_is_pascal or not sm70_tm.use_turbomind(envs.VLLM_SM70_FP8_TURBOMIND))
-            and not sm70_tm.forces_marlin()
+            and (
+                _is_pascal
+                or (
+                    self.sm70_policy.dequant_fallback
+                    and not self.sm70_policy.enabled
+                )
+            )
+            and not self.sm70_policy.force_marlin
         )
         self.use_sm70_fp8_turbomind = (
             self._sm70_without_fp8_hw
             and not _is_pascal
-            and sm70_tm.use_turbomind(envs.VLLM_SM70_FP8_TURBOMIND)
+            and self.sm70_policy.enabled
             and self.block_quant
             and self.weight_block_size == [128, 128]
         )
+        # 32 x 32 block scales (e.g. DeepSeek-V4.1): see utils.*_fp8_block32.
+        self.fp8_block32_candidate = _block32().is_candidate(self)
 
         if self.block_quant:
             assert not self.act_q_static
@@ -572,6 +561,43 @@ class Fp8LinearMethod(LinearMethodBase):
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         if getattr(layer, "sm70_fp8_turbomind", False):
             return
+        if getattr(layer, "fp8_block32_route", None) is not None:
+            return
+        if getattr(self, "fp8_block32_candidate", False) and _block32().prepare_layer(
+            self, layer
+        ):
+            return
+
+        if (
+            self.use_marlin
+            or (
+                not self.use_sm70_fp8_turbomind
+                and isinstance(
+                    getattr(self, "fp8_linear", None), QPN8Fp8BlockScaledMMLinearKernel
+                )
+            )
+        ) and getattr(layer, "is_bmm", False):
+            # Marlin packs one [N, K] matrix and cannot serve the grouped
+            # matmul of an is_bmm layer (DeepSeek-V4 wo_a on Turing), so the
+            # weight is dequantized once here and applied per group in apply().
+            assert self.block_quant, "is_bmm layers are block-quantized"
+            weight, weight_scale_inv = process_fp8_weight_block_strategy(
+                layer.weight, layer.weight_scale_inv
+            )
+            weight = self._dequantize_block_weight(
+                weight, weight_scale_inv, layer.orig_dtype
+            )
+            replace_parameter(layer, "weight", weight)
+            layer.dequantized_bmm = True
+            if isinstance(
+                getattr(self, "fp8_linear", None), QPN8Fp8BlockScaledMMLinearKernel
+            ):
+                logger.info_once(
+                    "Block FP8 QPN8 unavailable: grouped BMM uses the "
+                    "existing dequantized grouped implementation."
+                )
+                del self.fp8_linear
+            return
 
         if self.use_marlin:
             # Only Marlin kernels support `marlin_input_dtype`; guard to avoid
@@ -584,136 +610,16 @@ class Fp8LinearMethod(LinearMethodBase):
         input_scale = None
         # TODO(rob): refactor block quant into separate class.
         if self.use_sm70_fp8_turbomind:
-            weight = layer.weight
-            weight_scale_inv = layer.weight_scale_inv
-            assert self.weight_block_size is not None
-            if layer.orig_dtype != torch.float16:
-                raise RuntimeError(
-                    "SM70 TurboMind FP8 dense path currently requires fp16 "
-                    f"original weights, got {layer.orig_dtype}."
-                )
-            if not hasattr(torch.ops._C, "fp8_sm70_prepare"):
-                raise RuntimeError(
-                    "VLLM_SM70_FP8_TURBOMIND=1 requires a build with CUDA "
-                    "arch 7.0 and the SM70 TurboMind extension."
-                )
-
-            weight, weight_scale_inv = process_fp8_weight_block_strategy(
-                weight, weight_scale_inv
+            self.fp8_linear = init_sm70_fp8_linear_kernel(
+                activation_quant_key=self.activation_quant_key,
+                weight_quant_key=self.weight_quant_key,
+                input_dtype=self.input_dtype,
+                out_dtype=self.out_dtype,
+                weight_shape=tuple(layer.weight.shape),
+                is_scale_e8m0=self.is_scale_e8m0,
+                is_bmm=getattr(layer, "is_bmm", False),
             )
-            if weight_scale_inv.dtype != torch.float32:
-                weight_scale_inv = weight_scale_inv.to(torch.float32)
-            if getattr(layer, "is_bmm", False):
-                group_count = int(getattr(layer, "bmm_batch_size", 0))
-                if group_count <= 0 or weight.shape[0] % group_count != 0:
-                    raise RuntimeError(
-                        "SM70 TurboMind grouped FP8 requires a positive group "
-                        f"count dividing weight rows, got groups={group_count}, "
-                        f"weight={tuple(weight.shape)}."
-                    )
-                rows_per_group = weight.shape[0] // group_count
-                if rows_per_group % self.weight_block_size[0] != 0:
-                    raise RuntimeError(
-                        "SM70 TurboMind grouped FP8 requires each group output "
-                        f"to align to block_n={self.weight_block_size[0]}, got "
-                        f"{rows_per_group}."
-                    )
-                scale_rows_per_group = rows_per_group // self.weight_block_size[0]
-                expected_scale_rows = scale_rows_per_group * group_count
-                if weight_scale_inv.shape[0] != expected_scale_rows:
-                    raise RuntimeError(
-                        "SM70 TurboMind grouped FP8 scale rows do not match "
-                        f"weights: expected {expected_scale_rows}, got "
-                        f"{weight_scale_inv.shape[0]}."
-                    )
-
-                prepared_weights = []
-                prepared_scales = []
-                metas = []
-                for group_idx in range(group_count):
-                    row_start = group_idx * rows_per_group
-                    scale_start = group_idx * scale_rows_per_group
-                    tm_weight, tm_scale, meta = sm70_ops.fp8_sm70_prepare(
-                        weight[row_start : row_start + rows_per_group].contiguous(),
-                        weight_scale_inv[
-                            scale_start : scale_start + scale_rows_per_group
-                        ].contiguous(),
-                        self.weight_block_size[0],
-                        False,
-                    )
-                    prepared_weights.append(tm_weight)
-                    prepared_scales.append(tm_scale)
-                    metas.append(meta)
-
-                first_meta = metas[0]
-                if any(
-                    int(meta[0].item()) != int(first_meta[0].item())
-                    or int(meta[1].item()) != int(first_meta[1].item())
-                    for meta in metas[1:]
-                ):
-                    raise RuntimeError(
-                        "SM70 TurboMind grouped FP8 produced inconsistent layouts."
-                    )
-                replace_parameter(layer, "weight", torch.stack(prepared_weights))
-                replace_parameter(
-                    layer, "weight_scale_inv", torch.stack(prepared_scales)
-                )
-                layer.input_scale = None
-                layer.sm70_fp8_turbomind = True
-                layer.sm70_fp8_bmm = True
-                layer.sm70_fp8_bmm_groups = group_count
-                layer.sm70_fp8_bmm_output_size = rows_per_group
-                layer.register_buffer("sm70_fp8_meta", first_meta, persistent=False)
-                layer.sm70_fp8_k_ld = int(first_meta[0].item())
-                layer.sm70_fp8_q_ld = int(first_meta[1].item())
-                logger.info_once(
-                    "SM70 FP8 TurboMind grouped-BMM path enabled for DeepSeek V4."
-                )
-                return
-            is_gated_silu_layer = self._is_sm70_gated_silu_layer(layer)
-            use_gated_silu = is_gated_silu_layer and envs.VLLM_SM70_FP8_DENSE_GATED_SILU
-            tm_weight, tm_scales, meta = sm70_ops.fp8_sm70_prepare(
-                weight,
-                weight_scale_inv,
-                self.weight_block_size[0],
-                use_gated_silu,
-            )
-            if is_gated_silu_layer and not use_gated_silu:
-                logger.info_once(
-                    "SM70 FP8 dense gated-SiLU layout disabled; skipping "
-                    "the extra gate_up_proj TurboMind copy. Set "
-                    "VLLM_SM70_FP8_DENSE_GATED_SILU=1 to enable it."
-                )
-            if use_gated_silu:
-                layer.sm70_fp8_gated_silu = True
-                layer.sm70_fp8_gated_silu_primary = True
-                layer.sm70_fp8_gated_silu_k_ld = int(meta[0].item())
-                layer.sm70_fp8_gated_silu_q_ld = int(meta[1].item())
-                logger.info_once(
-                    "SM70 FP8 dense gated-SiLU single-layout path enabled."
-                )
-            replace_parameter(layer, "weight", tm_weight)
-            replace_parameter(layer, "weight_scale_inv", tm_scales)
-            layer.input_scale = None
-            layer.sm70_fp8_turbomind = True
-            layer.register_buffer("sm70_fp8_meta", meta, persistent=False)
-            layer.sm70_fp8_k_ld = int(meta[0].item())
-            layer.sm70_fp8_q_ld = int(meta[1].item())
-            if (
-                envs.VLLM_SM70_FP8_PREFILL_EXACT_DENSE
-                and hasattr(torch.ops._C, "fp8_gemm_sm70_prefill_dispatch_out")
-                and _is_sm70_fp8_prefill_exact_dense_layer(layer)
-            ):
-                workspace = _get_sm70_fp8_prefill_exact_dense_workspace(tm_weight)
-                if workspace is not None:
-                    layer.sm70_fp8_prefill_exact_dense_workspace_ptr = (
-                        workspace.data_ptr()
-                    )
-                    logger.info_once(
-                        "SM70 FP8 exact-dense prefill path enabled with a bounded "
-                        "85 MiB workspace."
-                    )
-            logger.info_once("SM70 FP8 TurboMind W8A16 dense path enabled.")
+            self.fp8_linear.process_weights_after_loading(layer)
             return
 
         if self.block_quant:
@@ -829,6 +735,24 @@ class Fp8LinearMethod(LinearMethodBase):
             return (weight.to(dtype) * scales.view(-1, 1)).contiguous()
         return (weight.to(dtype) * scales).contiguous()
 
+    def supports_direct_output(self, layer: torch.nn.Module) -> bool:
+        check = getattr(self.fp8_linear, "supports_direct_output", None)
+        return bool(callable(check) and check(layer))
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if output is not None:
+            if not self.supports_direct_output(layer):
+                raise ValueError("Direct output buffer is not supported for layer")
+            fp8_linear: Any = self.fp8_linear
+            return fp8_linear.apply_weights(layer, x, bias, output=output)
+        return self.apply(layer, x, bias)
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -836,86 +760,11 @@ class Fp8LinearMethod(LinearMethodBase):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if getattr(layer, "sm70_fp8_turbomind", False):
-            if getattr(layer, "sm70_fp8_bmm", False):
-                group_count = int(layer.sm70_fp8_bmm_groups)
-                output_size = int(layer.sm70_fp8_bmm_output_size)
-                if x.ndim < 2 or x.shape[-2] != group_count:
-                    raise RuntimeError(
-                        "SM70 grouped FP8 input must end in [groups, K], got "
-                        f"{tuple(x.shape)} for groups={group_count}."
-                    )
-                x_grouped = x.reshape(-1, group_count, x.shape[-1])
-                x_by_group = x_grouped.transpose(0, 1).contiguous()
-                out_by_group = torch.empty(
-                    (group_count, x_grouped.shape[0], output_size),
-                    device=x.device,
-                    dtype=x.dtype,
-                )
-                for group_idx in range(group_count):
-                    sm70_ops.fp8_gemm_sm70_out(
-                        out_by_group[group_idx],
-                        x_by_group[group_idx],
-                        layer.weight[group_idx],
-                        layer.weight_scale_inv[group_idx],
-                        128,
-                        layer.sm70_fp8_k_ld,
-                        layer.sm70_fp8_q_ld,
-                        False,
-                    )
-                out = out_by_group.transpose(0, 1).reshape(
-                    *x.shape[:-2], group_count, output_size
-                )
-                if bias is not None:
-                    out.add_(bias.view(group_count, output_size))
-                return out
+            return self.fp8_linear.apply_weights(layer, x, bias)
 
-            out_shape = (*x.shape[:-1], layer.output_size_per_partition)
-            x_2d = x.reshape(-1, x.shape[-1])
-            if x_2d.stride(-1) != 1:
-                x_2d = x_2d.contiguous()
-            out_2d = torch.empty(
-                (x_2d.shape[0], layer.output_size_per_partition),
-                device=x.device,
-                dtype=x.dtype,
-            )
-            prefill_workspace_ptr = getattr(
-                layer, "sm70_fp8_prefill_exact_dense_workspace_ptr", None
-            )
-            if prefill_workspace_ptr is not None and x_2d.dtype == torch.float16:
-                sm70_ops.fp8_gemm_sm70_prefill_dispatch_out(
-                    out_2d,
-                    prefill_workspace_ptr,
-                    x_2d,
-                    layer.weight,
-                    layer.weight_scale_inv,
-                    128,
-                    layer.sm70_fp8_k_ld,
-                    layer.sm70_fp8_q_ld,
-                    False,
-                    _SM70_FP8_PREFILL_DENSE_MIN_M,
-                )
-            else:
-                sm70_ops.fp8_gemm_sm70_out(
-                    out_2d,
-                    x_2d,
-                    layer.weight,
-                    layer.weight_scale_inv,
-                    128,
-                    layer.sm70_fp8_k_ld,
-                    layer.sm70_fp8_q_ld,
-                    False,
-                )
-            if getattr(layer, "sm70_fp8_gated_silu_primary", False):
-                out_features = layer.output_size_per_partition // 2
-                out_2d = (
-                    out_2d.reshape(x_2d.shape[0], out_features, 2)
-                    .transpose(1, 2)
-                    .reshape(x_2d.shape[0], layer.output_size_per_partition)
-                )
-            out = out_2d.reshape(out_shape)
-            if bias is not None:
-                out.add_(bias)
-            return out
+        block32_route = getattr(layer, "fp8_block32_route", None)
+        if block32_route is not None:
+            return _block32().apply_layer(layer, x, bias)
 
         if self.use_sm70_dequant_fallback:
             w = layer.weight
@@ -931,6 +780,15 @@ class Fp8LinearMethod(LinearMethodBase):
                         out = out + bias
                     return out
             return torch.nn.functional.linear(x, w, bias)
+
+        if getattr(layer, "dequantized_bmm", False):
+            # x ends in [groups, K]; group g multiplies rows g*R:(g+1)*R.
+            group_count = int(layer.bmm_batch_size)
+            weight = layer.weight.view(group_count, -1, x.shape[-1])
+            out = torch.einsum("...gk,grk->...gr", x, weight)
+            if bias is not None:
+                out.add_(bias.view(group_count, -1))
+            return out
 
         # if batch invariant mode is enabled, prefer direct FP8 path
         # we will use BF16 dequant when direct FP8 is not supported.
@@ -974,63 +832,11 @@ class Fp8LinearMethod(LinearMethodBase):
 
         return self.fp8_linear.apply_weights(layer, x, bias)
 
-    def apply_fused_silu_and_mul(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-    ) -> torch.Tensor | None:
-        if not getattr(layer, "sm70_fp8_gated_silu", False):
-            return None
+    def apply_fused_silu_and_mul(self, layer, x):
         if not getattr(layer, "sm70_fp8_turbomind", False):
             return None
-
-        x_2d = x.reshape(-1, x.shape[-1])
-        if x_2d.stride(-1) != 1:
-            x_2d = x_2d.contiguous()
-        out_features = layer.output_size_per_partition // 2
-        out_2d = torch.empty(
-            (x_2d.shape[0], out_features),
-            device=x.device,
-            dtype=x.dtype,
-        )
-        if getattr(layer, "sm70_fp8_gated_silu_primary", False):
-            weight = layer.weight
-            scales = layer.weight_scale_inv
-            k_ld = int(layer.sm70_fp8_k_ld)
-            q_ld = int(layer.sm70_fp8_q_ld)
-        else:
-            weight = layer.sm70_fp8_gated_silu_weight
-            scales = layer.sm70_fp8_gated_silu_scales
-            k_ld = int(layer.sm70_fp8_gated_silu_k_ld)
-            q_ld = int(layer.sm70_fp8_gated_silu_q_ld)
-        prefill_workspace_ptr = getattr(
-            layer, "sm70_fp8_prefill_exact_dense_workspace_ptr", None
-        )
-        if prefill_workspace_ptr is not None and x_2d.dtype == torch.float16:
-            sm70_ops.fp8_gemm_sm70_prefill_dispatch_out(
-                out_2d,
-                prefill_workspace_ptr,
-                x_2d,
-                weight,
-                scales,
-                128,
-                k_ld,
-                q_ld,
-                True,
-                _SM70_FP8_PREFILL_DENSE_MIN_M,
-            )
-            return out_2d.reshape(*x.shape[:-1], out_features)
-        sm70_ops.fp8_gemm_sm70_out(
-            out_2d,
-            x_2d,
-            weight,
-            scales,
-            128,
-            k_ld,
-            q_ld,
-            True,
-        )
-        return out_2d.reshape(*x.shape[:-1], out_features)
+        assert isinstance(self.fp8_linear, TurboMindFp8LinearKernel)
+        return self.fp8_linear.apply_fused_silu_and_mul(layer, x)
 
 
 # TODO(future PR): remove this class in favor of
@@ -1138,9 +944,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             current_platform.is_cuda()
             and current_platform.has_device_capability(70)
             and not current_platform.has_device_capability(75)
-            and envs.VLLM_SM70_FP8_DEQUANT_FALLBACK
-            and envs.VLLM_SM70_FP8_MOE_DEQUANT_FALLBACK
-            and not sm70_tm.use_turbomind(envs.VLLM_SM70_FP8_TURBOMIND)
+            and sm70_tm.format_option("fp8", "dequant_fallback")
+            and sm70_tm.format_option("fp8", "moe_dequant_fallback")
+            and not sm70_tm.format_enabled("fp8")
             and not sm70_tm.forces_marlin()
         )
         self._fallback_unquantized_method: UnquantizedFusedMoEMethod | None = None
@@ -1734,6 +1540,15 @@ class Fp8KVCacheMethod(BaseKVCacheMethod):
 
     def __init__(self, quant_config: Fp8Config):
         super().__init__(quant_config)
+
+
+# Historical private helpers used by benchmark and workspace tooling.
+_get_sm70_fp8_prefill_exact_dense_workspace = (
+    _workspace_compat._get_sm70_fp8_prefill_exact_dense_workspace
+)
+_sm70_fp8_prefill_dense_workspaces = (
+    _workspace_compat._sm70_fp8_prefill_dense_workspaces
+)
 
 # Pascal Q8_0 GGUF-DP4A method (bottom import: breaks the
 # fp8<->q80 cycle; q80 imports Fp8LinearMethod/_w16a16_apply from here).

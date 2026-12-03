@@ -12,6 +12,7 @@ from pydantic import Field
 
 from vllm.config import AttentionConfig, CompilationConfig, ModelConfig, config
 from vllm.engine.arg_utils import (
+    _UNSET_RETENTION_INTERVAL,
     EngineArgs,
     _expand_json_human_readable_numbers,
     contains_type,
@@ -227,6 +228,12 @@ class _FakeSM70Platform:
         return SimpleNamespace(major=7, minor=0)
 
 
+class _FakeSM75Platform(_FakeSM70Platform):
+    @staticmethod
+    def get_device_capability():
+        return SimpleNamespace(major=7, minor=5)
+
+
 def _fake_qwen_hybrid_model_config():
     return SimpleNamespace(
         hf_text_config=SimpleNamespace(
@@ -237,20 +244,45 @@ def _fake_qwen_hybrid_model_config():
     )
 
 
-def _apply_sm70_defaults(monkeypatch, *, env=None, speculative_config=None):
+def _apply_sm70_defaults(
+    monkeypatch,
+    *,
+    env=None,
+    speculative_config=None,
+    enable_prefix_caching=None,
+    max_num_seqs=None,
+    max_num_batched_tokens=None,
+    performance_mode="balanced",
+    kernel_config=None,
+    **engine_kwargs,
+):
     for key in (
         "VLLM_1CAT_ENABLE_SM70_MTP_DEFAULTS",
         "VLLM_1CAT_ENABLE_QWEN35_MTP_DEFAULTS",
         "VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS",
         "VLLM_1CAT_DISABLE_QWEN35_MTP_DEFAULTS",
+        "VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS",
     ):
         monkeypatch.delenv(key, raising=False)
     for key, value in (env or {}).items():
         monkeypatch.setenv(key, value)
     monkeypatch.setattr("vllm.engine.arg_utils.current_platform", _FakeSM70Platform())
+    monkeypatch.setattr(
+        "vllm.engine.arg_utils.get_model_path", lambda model, revision: model
+    )
 
-    args = EngineArgs(model="dummy", tensor_parallel_size=4)
+    args = EngineArgs(
+        model="dummy",
+        tensor_parallel_size=4,
+        enable_prefix_caching=enable_prefix_caching,
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=max_num_batched_tokens,
+        performance_mode=performance_mode,
+        **engine_kwargs,
+    )
     args.speculative_config = speculative_config
+    if kernel_config is not None:
+        args.kernel_config = kernel_config
     args._maybe_apply_sm70_mtp_defaults(
         UsageContext.OPENAI_API_SERVER,
         _fake_qwen_hybrid_model_config(),
@@ -267,6 +299,80 @@ def test_sm70_serving_defaults_do_not_auto_enable_mtp(monkeypatch):
     assert args.compilation_config.cudagraph_capture_sizes is None
 
 
+def test_sm70_hybrid_prefix_cache_defaults_to_release_geometry(monkeypatch):
+    # #1422: the generic 16-token geometry never yields a reusable checkpoint.
+    args = _apply_sm70_defaults(monkeypatch)
+
+    assert args.block_size == 2048
+    assert args.mamba_block_size == 2048
+    assert args.partial_prefix_cache is True
+    assert args.prefix_cache_retention_interval == 8192
+
+
+def test_sm70_hybrid_prefix_cache_keeps_explicit_geometry(monkeypatch):
+    args = _apply_sm70_defaults(
+        monkeypatch,
+        enable_prefix_caching=True,
+        block_size=2048,
+        mamba_block_size=8192,
+        partial_prefix_cache=False,
+    )
+
+    assert args.block_size == 2048
+    assert args.mamba_block_size == 8192
+    assert args.partial_prefix_cache is False
+    # The interval is only defaulted for the verified 2048/2048 geometry.
+    assert args.prefix_cache_retention_interval == _UNSET_RETENTION_INTERVAL
+
+
+@pytest.mark.parametrize("interval", [0, 4096, None])
+def test_sm70_hybrid_prefix_cache_keeps_explicit_interval(monkeypatch, interval):
+    # An explicit 0 (no periodic checkpoints) or None (dense admission) is a
+    # choice, not "unset".
+    args = _apply_sm70_defaults(monkeypatch, prefix_cache_retention_interval=interval)
+
+    assert args.block_size == 2048
+    assert args.prefix_cache_retention_interval == interval
+
+
+def test_prefix_cache_retention_interval_cli_keeps_explicit_zero():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    assert (
+        parser.parse_args([]).prefix_cache_retention_interval
+        == _UNSET_RETENTION_INTERVAL
+    )
+    parsed = parser.parse_args(["--prefix-cache-retention-interval", "0"])
+    assert parsed.prefix_cache_retention_interval == 0
+
+
+def test_sm70_hybrid_prefix_cache_host_kv_keeps_tail_checkpoints(monkeypatch):
+    # Periodic checkpoints evicted other sessions' tail states from the small
+    # host-KV state pool (Flash-Next 64K x4: 28.9 -> 97.9 tok/s without them).
+    args = _apply_sm70_defaults(
+        monkeypatch, kernel_config=SimpleNamespace(qsa_host_kv=True)
+    )
+
+    assert args.block_size == 2048
+    assert args.prefix_cache_retention_interval == _UNSET_RETENTION_INTERVAL
+
+
+def test_sm70_hybrid_prefix_cache_geometry_needs_prefix_caching(monkeypatch):
+    args = _apply_sm70_defaults(monkeypatch, enable_prefix_caching=False)
+
+    assert args.block_size is None
+    assert args.mamba_block_size is None
+    assert args.partial_prefix_cache is None
+
+
+def test_partial_prefix_cache_cli_is_tri_state():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    assert parser.parse_args([]).partial_prefix_cache is None
+    assert parser.parse_args(["--partial-prefix-cache"]).partial_prefix_cache
+    assert (
+        parser.parse_args(["--no-partial-prefix-cache"]).partial_prefix_cache is False
+    )
+
+
 def test_sm70_mtp_defaults_require_env_opt_in(monkeypatch):
     args = _apply_sm70_defaults(
         monkeypatch,
@@ -277,23 +383,46 @@ def test_sm70_mtp_defaults_require_env_opt_in(monkeypatch):
         "method": "mtp",
         "num_speculative_tokens": 4,
         "use_local_argmax_reduction": True,
-        "draft_sample_method": "probabilistic",
+        "draft_sample_method": "greedy",
         "attention_backend": "FLASH_ATTN_V100",
     }
     assert args.enable_prefix_caching is True
     assert args.mamba_cache_mode == "align"
-    assert args.max_num_seqs == 4
+    assert args.max_num_seqs is None
+    assert args.compilation_config.cudagraph_capture_sizes is None
+
+
+def test_sm70_mtp_split_cudagraphs_are_opt_in(monkeypatch):
+    args = _apply_sm70_defaults(
+        monkeypatch,
+        env={
+            "VLLM_1CAT_ENABLE_SM70_MTP_DEFAULTS": "1",
+            "VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS": "1",
+        },
+    )
+
+    assert args.compilation_config.cudagraph_capture_sizes is None
+
+
+def test_sm70_mtp_split_cudagraphs_cover_production_batches(monkeypatch):
+    args = _apply_sm70_defaults(
+        monkeypatch,
+        env={
+            "VLLM_1CAT_ENABLE_SM70_MTP_DEFAULTS": "1",
+            "VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS": "1",
+        },
+        max_num_seqs=16,
+    )
+
     assert args.compilation_config.cudagraph_capture_sizes == [
-        1,
-        2,
-        4,
         5,
-        8,
-        9,
         10,
         15,
-        18,
         20,
+        30,
+        40,
+        60,
+        80,
     ]
 
 
@@ -330,13 +459,107 @@ def test_sm70_explicit_mtp_still_gets_safe_defaults(monkeypatch):
     assert args.speculative_config == {
         "method": "mtp",
         "num_speculative_tokens": 2,
-        "draft_sample_method": "probabilistic",
+        "draft_sample_method": "greedy",
         "use_local_argmax_reduction": True,
         "attention_backend": "FLASH_ATTN_V100",
     }
     assert args.enable_prefix_caching is True
     assert args.mamba_cache_mode == "align"
+    assert args.max_num_seqs is None
+
+
+def test_sm70_explicit_dflash_preserves_probabilistic_default(monkeypatch):
+    args = _apply_sm70_defaults(
+        monkeypatch,
+        speculative_config={"method": "dflash", "num_speculative_tokens": 7},
+    )
+
+    assert args.speculative_config == {
+        "method": "dflash",
+        "num_speculative_tokens": 7,
+        "draft_sample_method": "probabilistic",
+        "attention_backend": "FLASH_ATTN_V100",
+    }
+    assert args.enable_prefix_caching is True
+    assert args.mamba_cache_mode == "align"
+    assert args.max_num_seqs is None
+    assert args.max_num_batched_tokens is None
+
+
+def test_sm70_dflash_interactivity_preserves_capacity_defaults(monkeypatch):
+    args = _apply_sm70_defaults(
+        monkeypatch,
+        speculative_config={"method": "dflash", "num_speculative_tokens": 7},
+        performance_mode="interactivity",
+    )
+
+    assert args.speculative_config == {
+        "method": "dflash",
+        "num_speculative_tokens": 7,
+        "draft_sample_method": "probabilistic",
+        "attention_backend": "FLASH_ATTN_V100",
+    }
+    assert args.max_num_seqs is None
+    assert args.max_num_batched_tokens is None
+
+
+def test_sm70_dflash_interactivity_preserves_capacity_overrides(monkeypatch):
+    args = _apply_sm70_defaults(
+        monkeypatch,
+        speculative_config={"method": "dflash", "num_speculative_tokens": 7},
+        max_num_seqs=4,
+        max_num_batched_tokens=8192,
+        performance_mode="interactivity",
+    )
+
     assert args.max_num_seqs == 4
+    assert args.max_num_batched_tokens == 8192
+
+
+def test_sm70_dflash_defaults_ignore_legacy_mtp_disable(monkeypatch):
+    args = _apply_sm70_defaults(
+        monkeypatch,
+        env={"VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS": "1"},
+        speculative_config={"method": "dflash", "num_speculative_tokens": 7},
+        performance_mode="interactivity",
+    )
+
+    assert args.speculative_config["attention_backend"] == "FLASH_ATTN_V100"
+    assert args.speculative_config["draft_sample_method"] == "probabilistic"
+    assert args.max_num_seqs is None
+    assert args.max_num_batched_tokens is None
+
+
+def test_sm70_speculative_defaults_do_not_apply_to_sm75(monkeypatch):
+    monkeypatch.setattr("vllm.engine.arg_utils.current_platform", _FakeSM75Platform())
+    args = EngineArgs(model="dummy", tensor_parallel_size=4)
+    args.speculative_config = {"method": "dflash", "num_speculative_tokens": 7}
+
+    args._maybe_apply_sm70_mtp_defaults(
+        UsageContext.OPENAI_API_SERVER,
+        _fake_qwen_hybrid_model_config(),
+    )
+
+    assert args.speculative_config == {
+        "method": "dflash",
+        "num_speculative_tokens": 7,
+    }
+
+
+def test_sm70_explicit_dflash_accepts_explicit_greedy(monkeypatch):
+    args = _apply_sm70_defaults(
+        monkeypatch,
+        speculative_config={
+            "method": "dflash",
+            "num_speculative_tokens": 7,
+            "draft_sample_method": "greedy",
+        },
+        enable_prefix_caching=True,
+    )
+
+    assert args.speculative_config["draft_sample_method"] == "greedy"
+    assert args.enable_prefix_caching is True
+    assert args.mamba_cache_mode == "align"
 
 
 @pytest.mark.parametrize(
@@ -765,3 +988,27 @@ def test_cloud_storage_tokenizer_skips_get_model_path(monkeypatch):
     args = EngineArgs(model="s3://bucket/model", tokenizer="s3://bucket/tokenizer")
     assert args.model == "s3://bucket/model"
     assert args.tokenizer == "s3://bucket/tokenizer"
+
+
+def test_engine_args_defaults_to_non_mixed_phase_pure_scheduling():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    parsed = parser.parse_args([])
+    assert parsed.mixed_prefill_step_latency_ms == 0.0
+    assert parsed.split_mtp_phase_pure is None
+    assert parser.parse_args(["--split-mtp-phase-pure"]).split_mtp_phase_pure is True
+    assert (
+        parser.parse_args(["--no-split-mtp-phase-pure"]).split_mtp_phase_pure is False
+    )
+
+
+def test_sm70_hybrid_prefix_cache_applies_even_when_mtp_defaults_disabled(monkeypatch):
+    args = _apply_sm70_defaults(
+        monkeypatch,
+        env={"VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS": "1"},
+    )
+    assert args.speculative_config is None
+    assert args.enable_prefix_caching is True
+    assert args.mamba_cache_mode == "align"
+    assert args.block_size == 2048
+    assert args.mamba_block_size == 2048
+    assert args.partial_prefix_cache is True

@@ -3,13 +3,14 @@
 import numpy as np
 import torch
 
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import (
+    MAX_NUM_ALLOWED_TOKEN_IDS,
+    MAX_NUM_LOGIT_BIAS_TOKENS,
+    MAX_NUM_STOP_TOKEN_IDS,
+    SamplingParams,
+)
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBackedTensor
-
-MAX_NUM_ALLOWED_TOKEN_IDS = 1024
-MAX_NUM_LOGIT_BIAS_TOKENS = 1024
-MAX_NUM_STOP_TOKEN_IDS = 128
 
 
 class LogitBiasState:
@@ -88,7 +89,8 @@ class LogitBiasState:
 
         # Min tokens.
         min_tokens = sampling_params.min_tokens
-        min_len = prompt_len + min_tokens
+        # Sampling uses the zero-based position of the last input token.
+        min_len = prompt_len + min_tokens - 1
         self.min_lens.np[req_idx] = min_len
         stop_token_ids = sampling_params.all_stop_token_ids
         if min_tokens > 0 and stop_token_ids:
@@ -189,6 +191,8 @@ def _bias_kernel(
             logits_ptr + token_idx * logits_stride + allowed_token_ids, mask=mask
         )
 
+        tl.debug_barrier()  # save must read original logits before the -inf overwrite
+
         # Set logits to -inf for all tokens.
         for i in range(0, vocab_size, LOGITS_BLOCK_SIZE):
             offset = i + tl.arange(0, LOGITS_BLOCK_SIZE)
@@ -197,6 +201,8 @@ def _bias_kernel(
                 -float("inf"),
                 mask=offset < vocab_size,
             )
+
+        tl.debug_barrier()  # -inf overwrite must finish before restoring saved logits
 
         # Restore logits for allowed token IDs.
         tl.store(

@@ -36,6 +36,41 @@ def test_nixl_side_channel_host_is_not_compile_factor(
     assert "VLLM_NIXL_SIDE_CHANNEL_HOST" not in envs.compile_factors()
 
 
+def test_unregistered_vllm_env_vars_are_compile_factors(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """An out-of-tree kernel switch must change the compile cache key.
+
+    Forks and plugins read their own VLLM_-prefixed variables straight from
+    os.environ, so this module never declares them. They still select
+    kernels, so a compiled artifact from one route must not be reused for
+    another.
+    """
+    monkeypatch.delenv("VLLM_OUT_OF_TREE_KERNEL_ROUTE", raising=False)
+    baseline = envs.compile_factors()
+    assert "VLLM_OUT_OF_TREE_KERNEL_ROUTE" not in baseline
+
+    monkeypatch.setenv("VLLM_OUT_OF_TREE_KERNEL_ROUTE", "qpn")
+    with_switch = envs.compile_factors()
+    assert with_switch["VLLM_OUT_OF_TREE_KERNEL_ROUTE"] == "qpn"
+    assert with_switch != baseline
+
+    monkeypatch.setenv("VLLM_OUT_OF_TREE_KERNEL_ROUTE", "marlin")
+    assert envs.compile_factors() != with_switch
+
+
+def test_ignored_factors_stay_out_even_when_unregistered(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The ignore list wins over the out-of-tree sweep."""
+    monkeypatch.setenv("VLLM_PORT", "1234")
+    monkeypatch.setenv("VLLM_CACHE_ROOT", "/tmp/some-cache")
+
+    factors = envs.compile_factors()
+    assert "VLLM_PORT" not in factors
+    assert "VLLM_CACHE_ROOT" not in factors
+
+
 def test_getattr_with_cache(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("VLLM_HOST_IP", "1.1.1.1")
     monkeypatch.setenv("VLLM_PORT", "1234")
@@ -121,6 +156,85 @@ def test_precompiled_install_flags_are_orthogonal() -> None:
         assert environment_variables["VLLM_USE_PRECOMPILED_RUST"]() is False
 
 
+def test_sm70_concurrency_tuning_envs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    defaults = {
+        "VLLM_SM70_TP4_MTP_AR_BLOCK_TUNING": False,
+        "VLLM_SM70_TOPK_TOPP_8_WARPS": False,
+        "VLLM_SM70_TP4_PUSH_ALLREDUCE_CONCURRENCY": True,
+    }
+    for name, default in defaults.items():
+        monkeypatch.delenv(name, raising=False)
+        assert environment_variables[name]() is default
+        monkeypatch.setenv(name, "1")
+        assert environment_variables[name]() is True
+        monkeypatch.setenv(name, "0")
+        assert environment_variables[name]() is False
+
+    for name in (
+        "VLLM_SM70_FP8_QPN8_M16",
+        "VLLM_SM70_FP8_QPN8_M32_CHUNKED",
+        "VLLM_SM70_FP8_QPN8_M32_NATIVE",
+        "VLLM_SM70_NVFP4_QPN2_M16_NATIVE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+        assert environment_variables[name]() is True
+        monkeypatch.setenv(name, "0")
+        assert environment_variables[name]() is False
+
+    name = "VLLM_SM70_MTP_MOE_TUNED_CONFIG"
+    monkeypatch.delenv(name, raising=False)
+    assert environment_variables[name]() is True
+    monkeypatch.setenv(name, "0")
+    assert environment_variables[name]() is False
+
+    name = "VLLM_SM70_TOPK_TOPP_B8_B16_8_WARPS"
+    monkeypatch.delenv(name, raising=False)
+    assert environment_variables[name]() is True
+    monkeypatch.setenv(name, "0")
+    assert environment_variables[name]() is False
+
+    name = "VLLM_SM70_DSV4_QNORM_KV_FUSED_TP4"
+    monkeypatch.delenv(name, raising=False)
+    assert environment_variables[name]() is True
+    monkeypatch.setenv(name, "0")
+    assert environment_variables[name]() is False
+
+    name = "VLLM_SM70_FP8_PRESCALED_M1_DECODE"
+    monkeypatch.delenv(name, raising=False)
+    assert environment_variables[name]() is True
+    monkeypatch.setenv(name, "0")
+    assert environment_variables[name]() is False
+
+    name = "VLLM_SM70_FP8_PRESCALED_M1_SHARED_GATE"
+    monkeypatch.delenv(name, raising=False)
+    assert environment_variables[name]() is True
+    monkeypatch.setenv(name, "0")
+    assert environment_variables[name]() is False
+
+    name = "VLLM_SM70_MXFP4_MOE_BROADCAST_INPUT_DECODE"
+    monkeypatch.delenv(name, raising=False)
+    assert environment_variables[name]() is True
+    monkeypatch.setenv(name, "0")
+    assert environment_variables[name]() is False
+
+    for name in (
+        "VLLM_SM70_MXFP4_MOE_COMPACT_GROUPED_DECODE",
+        "VLLM_SM70_MXFP4_MOE_DIRECT_TOP6_DECODE",
+        "VLLM_SM70_MXFP4_MOE_DIRECT_ORDER_DECODE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+        assert environment_variables[name]() is True
+        monkeypatch.setenv(name, "0")
+        assert environment_variables[name]() is False
+
+    monkeypatch.delenv("VLLM_SM70_NVFP4_MOE_TUNE_MAX_TOKENS", raising=False)
+    assert environment_variables["VLLM_SM70_NVFP4_MOE_TUNE_MAX_TOKENS"]() == 128
+    monkeypatch.setenv("VLLM_SM70_NVFP4_MOE_TUNE_MAX_TOKENS", "640")
+    assert environment_variables["VLLM_SM70_NVFP4_MOE_TUNE_MAX_TOKENS"]() == 640
+
+
 def test_flash_v100_g6_sawtooth_pipeline_envs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -148,6 +262,33 @@ def test_flash_v100_g6_sawtooth_pipeline_envs(
         assert environment_variables[name]() == expected_int
         monkeypatch.setenv(name, str(expected_int + 1))
         assert environment_variables[name]() == expected_int + 1
+
+
+def test_flash_v100_e4m3_page800_fastpath_envs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bool_defaults = {
+        "VLLM_FLASH_V100_E4M3_PAGE800_FASTPATH": True,
+        "VLLM_FLASH_V100_E4M3_PAGE800_FASTPATH_TRACE": False,
+    }
+    for name, expected_bool in bool_defaults.items():
+        monkeypatch.delenv(name, raising=False)
+        assert environment_variables[name]() is expected_bool
+        monkeypatch.setenv(name, "0" if expected_bool else "1")
+        assert environment_variables[name]() is not expected_bool
+
+
+def test_flash_v100_dflash2_grouped_layout_envs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in (
+        "VLLM_FLASH_V100_DFLASH2_FIXED_INTERLEAVED",
+        "VLLM_FLASH_V100_DFLASH2_STAGE_PAGE_IDS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+        assert environment_variables[name]() is True
+        monkeypatch.setenv(name, "0")
+        assert environment_variables[name]() is False
 
 
 class TestEnvWithChoices:

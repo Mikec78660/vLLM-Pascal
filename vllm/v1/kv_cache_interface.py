@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import copy
 from collections import Counter
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from enum import Enum, IntEnum
 from math import prod
 from typing import TYPE_CHECKING
@@ -58,7 +58,7 @@ class KVQuantMode(IntEnum):
 
 def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
     """Map a ``kv_cache_dtype`` string to a :class:`KVQuantMode`."""
-    if kv_cache_dtype == "int8_per_token_head":
+    if kv_cache_dtype in ("int8", "int8_per_token_head"):
         return KVQuantMode.INT8_PER_TOKEN_HEAD
     if kv_cache_dtype == "fp8_per_token_head":
         return KVQuantMode.FP8_PER_TOKEN_HEAD
@@ -99,6 +99,21 @@ class KVCacheSpec:
 
     # number of tokens in a block
     block_size: int
+    dcp_sharded: bool = field(default=False, kw_only=True)
+    """Whether context parallel ranks own disjoint token slots in this cache."""
+
+    def global_block_size(
+        self, dcp_world_size: int = 1, pcp_world_size: int = 1
+    ) -> int:
+        """Token span represented by one physical block on this rank."""
+        if self.dcp_sharded:
+            return self.block_size * dcp_world_size * pcp_world_size
+        return self.block_size
+
+    @property
+    def prefix_cacheable(self) -> bool:
+        """Whether blocks owned by this spec can be shared by a prefix."""
+        return True
 
     @property
     def page_size_bytes(self) -> int:
@@ -123,6 +138,10 @@ class KVCacheSpec:
         """
         raise NotImplementedError
 
+    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
+        del vllm_config
+        return cdiv(max_len, self.block_size)
+
     def copy_with_new_block_size(self, block_size: int) -> Self:
         """
         Create a new KVCacheSpec from self but replacing the block size.
@@ -142,6 +161,7 @@ class KVCacheSpec:
 
 @dataclass(frozen=True, kw_only=True)
 class AttentionSpec(KVCacheSpec):
+    dcp_sharded: bool = True
     num_kv_heads: int
     head_size: int
     dtype: torch.dtype
@@ -153,6 +173,42 @@ class AttentionSpec(KVCacheSpec):
     # qwen4_exp spec ctors pass the kwargs.
     dcp_sharded: bool = False
     host_backed: bool = False
+
+    def copy_with_new_block_size(self, block_size: int) -> Self:
+        """
+        Create a new KVCacheSpec from self but replacing the block size.
+
+        A padded physical page is a byte count, not a token count, so growing
+        the logical block grows the payload underneath it. Keep the padding at
+        or above the new payload; otherwise the returned spec fails its own
+        ``page_size_padded >= real_page_size`` invariant the first time
+        ``page_size_bytes`` is read. (A MambaSpec page does not depend on the
+        block size, so only attention pages need this.)
+        """
+        new_spec = replace(self, block_size=block_size)
+        padded = self.page_size_padded
+        if padded is not None and new_spec.real_page_size_bytes > padded:
+            new_spec = replace(new_spec, page_size_padded=new_spec.real_page_size_bytes)
+        return new_spec
+
+    def layout_cache_dtype(self, configured_dtype: str) -> str:
+        """Bind carrier shape to this spec's declared quantization layout.
+
+        Target and draft share an allocator but may use different codecs. This
+        compatibility spelling is only for backend shape/block-dim APIs; each
+        attention implementation retains its independently bound reader codec.
+        """
+        if get_kv_quant_mode(configured_dtype) == self.kv_quant_mode:
+            return configured_dtype
+        # Keep one entry per KVQuantMode: a missing spelling raises KeyError
+        # during KV allocation, far from the mode that was actually requested.
+        return {
+            KVQuantMode.NONE: "auto",
+            KVQuantMode.FP8_PER_TENSOR: "fp8",
+            KVQuantMode.INT8_PER_TOKEN_HEAD: "int8_per_token_head",
+            KVQuantMode.FP8_PER_TOKEN_HEAD: "fp8_per_token_head",
+            KVQuantMode.NVFP4: "nvfp4",
+        }[self.kv_quant_mode]
 
     @property
     def page_size_bytes(self) -> int:
@@ -212,6 +268,9 @@ class FullAttentionSpec(AttentionSpec):
 
     head_size_v: int = 0  # type: ignore[assignment]  (0 == 'same as head_size'; guarded in real_page_size_bytes)
 
+    host_backed: bool = False
+    """Allocate authoritative attention pages in pinned host memory."""
+
     sliding_window: int | None = None
     """
     Default to None for not using sliding window attention.
@@ -228,7 +287,7 @@ class FullAttentionSpec(AttentionSpec):
         pcp_world_size = vllm_config.parallel_config.prefill_context_parallel_size
         # Note(hc): each dcp rank only need save
         # (max_model_len//dcp_world_size) tokens locally.
-        if dcp_world_size * pcp_world_size > 1:
+        if self.dcp_sharded and dcp_world_size * pcp_world_size > 1:
             max_model_len = cdiv(max_model_len, dcp_world_size * pcp_world_size)
         return cdiv(max_model_len, self.block_size) * self.page_size_bytes
 
@@ -267,6 +326,8 @@ class FullAttentionSpec(AttentionSpec):
         )
         merged_spec = cls(
             block_size=specs[0].block_size,
+            host_backed=specs[0].host_backed,
+            dcp_sharded=specs[0].dcp_sharded,
             num_kv_heads=specs[0].num_kv_heads,
             head_size=specs[0].head_size,
             head_size_v=specs[0].head_size_v,
@@ -275,8 +336,6 @@ class FullAttentionSpec(AttentionSpec):
             page_size_padded=specs[0].page_size_padded,
             sliding_window=cls.merge_window_sizes(sliding_window),
             attention_chunk_size=cls.merge_window_sizes(attention_chunk_size),
-            dcp_sharded=specs[0].dcp_sharded,
-            host_backed=specs[0].host_backed,
         )
         for spec in specs:
             for f in fields(AttentionSpec):
@@ -315,6 +374,22 @@ class FullAttentionSpec(AttentionSpec):
             * (self.head_size + _hsv)
             * get_dtype_size(self.dtype)
         )
+
+
+def _bind_cache_dtype_codec(spec: MLAAttentionSpec | SlidingWindowMLASpec):
+    # An MLA spec that names its cache dtype stores that codec. The KV
+    # allocator shapes every carrier by the codec a spec declares
+    # (AttentionSpec.layout_cache_dtype), so a packed fp8 page left at NONE
+    # would be reshaped as a 16-bit one of the wrong width.
+    if spec.cache_dtype_str is None:
+        return
+    codec = get_kv_quant_mode(spec.cache_dtype_str)
+    if spec.kv_quant_mode not in (KVQuantMode.NONE, codec):
+        raise ValueError(
+            f"kv_quant_mode {spec.kv_quant_mode.name} contradicts "
+            f"cache_dtype_str {spec.cache_dtype_str!r}"
+        )
+    object.__setattr__(spec, "kv_quant_mode", codec)
 
 
 def _apply_alignment_padding(spec: MLAAttentionSpec | SlidingWindowMLASpec):
@@ -363,6 +438,7 @@ class MLAAttentionSpec(FullAttentionSpec):
 
     def __post_init__(self):
         super().__post_init__()
+        _bind_cache_dtype_codec(self)
         _apply_alignment_padding(self)
 
     @property
@@ -371,6 +447,12 @@ class MLAAttentionSpec(FullAttentionSpec):
 
     @property
     def real_page_size_bytes(self) -> int:
+        if self.model_version == "glm5_next" and self.cache_dtype_str in {
+            "fp8",
+            "fp8_e4m3",
+        }:
+            # GLM-5.3 NoPE MLA: 512 E4M3 bytes + eight UE8M0 group scales.
+            return self.storage_block_size * 520
         if self.cache_dtype_str == "fp8_ds_mla":
             if self.model_version == "deepseek_v4":
                 # DeepseekV4: 448B NoPE + 128B RoPE + 8B fp8 scale = 584B per token.
@@ -391,6 +473,7 @@ class MLAAttentionSpec(FullAttentionSpec):
         assert all(isinstance(spec, MLAAttentionSpec) for spec in specs), (
             "All attention layers in the same KV cache group must be MLAAttentionSpec."
         )
+        assert len({spec.dcp_sharded for spec in specs}) == 1
         cache_dtype_str_set = set(spec.cache_dtype_str for spec in specs)
         compress_ratio_set = set(spec.compress_ratio for spec in specs)
         model_version_set = set(spec.model_version for spec in specs)
@@ -404,6 +487,7 @@ class MLAAttentionSpec(FullAttentionSpec):
         )
         return cls(
             block_size=specs[0].block_size,
+            dcp_sharded=specs[0].dcp_sharded,
             num_kv_heads=specs[0].num_kv_heads,
             head_size=specs[0].head_size,
             dtype=specs[0].dtype,
@@ -412,7 +496,6 @@ class MLAAttentionSpec(FullAttentionSpec):
             cache_dtype_str=cache_dtype_str_set.pop(),
             compress_ratio=compress_ratio_set.pop(),
             model_version=model_version_set.pop(),
-            dcp_sharded=specs[0].dcp_sharded,
             host_backed=specs[0].host_backed,
         )
 
@@ -425,11 +508,58 @@ class HiddenStateCacheSpec(MLAAttentionSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
+class PrefixAnchoredSWASpec(FullAttentionSpec):
+    """KV cache spec for prefix-anchored sliding-window attention.
+
+    Prefill (prompt/prefix) tokens are always globally visible.
+    Only the last ``decode_sliding_window`` generated tokens are kept in the
+    KV cache; gap blocks (between the prefill tail and the current decode
+    window) are evicted during each decode step to bound per-request memory
+    at O(prefix_blocks + window_blocks).
+    """
+
+    decode_sliding_window: int
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.decode_sliding_window <= 0:
+            raise ValueError("decode_sliding_window must be greater than zero")
+
+    @classmethod
+    def merge(cls, specs: list[Self]) -> Self:
+        assert all(isinstance(spec, PrefixAnchoredSWASpec) for spec in specs), (
+            "All attention layers in the same KV cache group must be "
+            "PrefixAnchoredSWASpec."
+        )
+        windows = {spec.decode_sliding_window for spec in specs}
+        assert len(windows) == 1, (
+            "All prefix-anchored SWA layers must share the same "
+            f"decode_sliding_window, got {windows}"
+        )
+        # Delegate common field merging to the parent, then reattach the
+        # decode window.
+        base = FullAttentionSpec.merge(specs)  # type: ignore[arg-type]
+        return cls(
+            block_size=base.block_size,
+            dcp_sharded=base.dcp_sharded,
+            num_kv_heads=base.num_kv_heads,
+            head_size=base.head_size,
+            head_size_v=base.head_size_v,
+            dtype=base.dtype,
+            kv_quant_mode=base.kv_quant_mode,
+            page_size_padded=base.page_size_padded,
+            sliding_window=base.sliding_window,
+            attention_chunk_size=base.attention_chunk_size,
+            decode_sliding_window=windows.pop(),
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
 class ChunkedLocalAttentionSpec(AttentionSpec):
     attention_chunk_size: int
 
     def max_admission_blocks_per_request(
-        self, max_num_batched_tokens: int, max_model_len: int
+        self, max_in_flight_tokens: int, max_model_len: int
     ) -> int:
         """Per-request admission cap, in blocks.
 
@@ -439,15 +569,15 @@ class ChunkedLocalAttentionSpec(AttentionSpec):
         """
         # During chunked prefill, we hold KV for at most one chunk window.
         num_tokens = min(
-            self.attention_chunk_size + max_num_batched_tokens, max_model_len
+            self.attention_chunk_size + max_in_flight_tokens, max_model_len
         )
         return cdiv(num_tokens, self.block_size)
 
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
         max_model_len = vllm_config.model_config.max_model_len
-        max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        max_in_flight_tokens = vllm_config.max_in_flight_tokens
         max_blocks = self.max_admission_blocks_per_request(
-            max_num_batched_tokens=max_num_batched_tokens, max_model_len=max_model_len
+            max_in_flight_tokens=max_in_flight_tokens, max_model_len=max_model_len
         )
         return max_blocks * self.page_size_bytes
 
@@ -484,7 +614,7 @@ class SlidingWindowSpec(AttentionSpec):
         )
 
     def max_admission_blocks_per_request(
-        self, max_num_batched_tokens: int, max_model_len: int
+        self, max_in_flight_tokens: int, max_model_len: int
     ) -> int:
         """Per-request admission cap, in blocks.
 
@@ -497,9 +627,7 @@ class SlidingWindowSpec(AttentionSpec):
         # During chunked prefill, we hold KV for the last `sliding_window-1`
         # computed tokens plus the newly scheduled tokens, and never more
         # than `max_model_len`.
-        num_tokens = min(
-            self.sliding_window - 1 + max_num_batched_tokens, max_model_len
-        )
+        num_tokens = min(self.sliding_window - 1 + max_in_flight_tokens, max_model_len)
         # +1 because the sliding window may not start from the beginning of
         # the block. E.g. block size 4 and num_token 4 needs two blocks
         # [XXCD][EF] to store the 6-token window [CDEF].
@@ -510,11 +638,35 @@ class SlidingWindowSpec(AttentionSpec):
             "DCP not support sliding window."
         )
         max_model_len = vllm_config.model_config.max_model_len
-        max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        max_in_flight_tokens = vllm_config.max_in_flight_tokens
         max_blocks = self.max_admission_blocks_per_request(
-            max_num_batched_tokens=max_num_batched_tokens, max_model_len=max_model_len
+            max_in_flight_tokens=max_in_flight_tokens, max_model_len=max_model_len
         )
         return max_blocks * self.page_size_bytes
+
+
+@dataclass(frozen=True, kw_only=True)
+class CircularBufferSpec(AttentionSpec):
+    """One fixed block per request for QSA's uncompressed key ring."""
+
+    head_size_v: int = 0
+
+    @property
+    def real_page_size_bytes(self) -> int:
+        return (
+            self.block_size
+            * self.num_kv_heads
+            * (self.head_size + self.head_size_v)
+            * get_dtype_size(self.dtype)
+        )
+
+    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
+        del vllm_config
+        return self.page_size_bytes
+
+    @property
+    def prefix_cacheable(self) -> bool:
+        return False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -528,6 +680,7 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
     model_version: str | None = None
 
     def __post_init__(self):
+        _bind_cache_dtype_codec(self)
         _apply_alignment_padding(self)
 
     @property
@@ -555,6 +708,7 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
             "All attention layers in the same KV cache group must be "
             "SlidingWindowMLASpec."
         )
+        assert len({spec.dcp_sharded for spec in specs}) == 1
         cache_dtype_str_set = set(spec.cache_dtype_str for spec in specs)
         compress_ratio_set = set(spec.compress_ratio for spec in specs)
         model_version_set = set(spec.model_version for spec in specs)
@@ -571,6 +725,7 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
         )
         return cls(
             block_size=specs[0].block_size,
+            dcp_sharded=specs[0].dcp_sharded,
             num_kv_heads=specs[0].num_kv_heads,
             head_size=specs[0].head_size,
             dtype=specs[0].dtype,
@@ -579,26 +734,54 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
             cache_dtype_str=cache_dtype_str_set.pop(),
             compress_ratio=compress_ratio_set.pop(),
             model_version=model_version_set.pop(),
-            dcp_sharded=specs[0].dcp_sharded,
             host_backed=specs[0].host_backed,
         )
+
+
+@dataclass(frozen=True, kw_only=True)
+class KpoolTailSpec(SlidingWindowSpec):
+    """Per-request circular cache for an incomplete GLM KPool group."""
+
+    def max_admission_blocks_per_request(
+        self, max_in_flight_tokens: int, max_model_len: int
+    ) -> int:
+        del max_in_flight_tokens, max_model_len
+        return 1
+
+    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
+        return 1
+
+    def is_uniform_with_collection(
+        self, kv_cache_specs: dict[str, KVCacheSpec]
+    ) -> bool:
+        return all(isinstance(spec, KpoolTailSpec) for spec in kv_cache_specs.values())
+
+    @property
+    def prefix_cacheable(self) -> bool:
+        return False
 
 
 @dataclass(frozen=True)
 class MambaSpec(KVCacheSpec):
     shapes: tuple[tuple[int, ...], ...]
-    dtypes: tuple[torch.dtype]
+    dtypes: tuple[torch.dtype, ...]
     page_size_padded: int | None = None
     mamba_type: MambaAttentionBackendEnum = MambaAttentionBackendEnum.MAMBA2
     mamba_cache_mode: str = "none"
     num_speculative_blocks: int = 0
+    # PLE short-conv state is replicated; GDN state is TP-sharded.
+    tp_replicated: bool = False
 
     @property
-    def page_size_bytes(self) -> int:
-        page_size = sum(
+    def real_page_size_bytes(self) -> int:
+        return sum(
             prod(shape) * get_dtype_size(dtype)
             for (shape, dtype) in zip(self.shapes, self.dtypes)
         )
+
+    @property
+    def page_size_bytes(self) -> int:
+        page_size = self.real_page_size_bytes
         if self.page_size_padded is not None:
             assert self.page_size_padded >= page_size
             return self.page_size_padded
@@ -663,6 +846,7 @@ class SinkFullAttentionSpec(FullAttentionSpec):
         )
         merged_spec = cls(
             block_size=specs[0].block_size,
+            dcp_sharded=specs[0].dcp_sharded,
             num_kv_heads=specs[0].num_kv_heads,
             head_size=specs[0].head_size,
             head_size_v=specs[0].head_size_v,
@@ -672,7 +856,6 @@ class SinkFullAttentionSpec(FullAttentionSpec):
             page_size_padded=specs[0].page_size_padded,
             sliding_window=cls.merge_window_sizes(sliding_window),
             attention_chunk_size=cls.merge_window_sizes(attention_chunk_size),
-            dcp_sharded=specs[0].dcp_sharded,
             host_backed=specs[0].host_backed,
         )
         for spec in specs:
@@ -700,6 +883,11 @@ class UniformTypeKVCacheSpecs(KVCacheSpec):
     """
 
     kv_cache_specs: dict[str, KVCacheSpec]
+    dcp_sharded: bool = field(default=True, kw_only=True)
+
+    @property
+    def prefix_cacheable(self) -> bool:
+        return all(spec.prefix_cacheable for spec in self.kv_cache_specs.values())
 
     @property
     def page_size_bytes(self) -> int:
@@ -713,11 +901,15 @@ class UniformTypeKVCacheSpecs(KVCacheSpec):
         return max_num_pages * self.page_size_bytes
 
     @classmethod
-    def is_uniform_type(cls, kv_cache_specs: dict[str, KVCacheSpec]) -> bool:
+    def is_uniform_type(
+        cls, kv_cache_specs: dict[str, KVCacheSpec], dcp_world_size: int = 1
+    ) -> bool:
         """
         Whether all layers have the same type of KV cache spec.
         """
-        block_sizes = set(spec.block_size for spec in kv_cache_specs.values())
+        block_sizes = {
+            spec.global_block_size(dcp_world_size) for spec in kv_cache_specs.values()
+        }
         if len(block_sizes) > 1:
             # Different block sizes, not uniform.
             return False
@@ -731,6 +923,10 @@ class UniformTypeKVCacheSpecs(KVCacheSpec):
                 isinstance(spec, SlidingWindowMLASpec)
                 and spec.sliding_window == one_spec.sliding_window
                 for spec in kv_cache_specs.values()
+            )
+        elif isinstance(one_spec, CircularBufferSpec):
+            return all(
+                isinstance(spec, CircularBufferSpec) for spec in kv_cache_specs.values()
             )
         elif isinstance(one_spec, FullAttentionSpec):
             return all(
@@ -765,14 +961,21 @@ class UniformTypeKVCacheSpecs(KVCacheSpec):
             )
 
     @classmethod
-    def from_specs(cls, kv_cache_specs: dict[str, KVCacheSpec]) -> Self | None:
+    def from_specs(
+        cls, kv_cache_specs: dict[str, KVCacheSpec], dcp_world_size: int = 1
+    ) -> Self | None:
         """
         Return a SameTypeKVCacheSpecs object if all layers have the same type
         of KV cache spec. Return None if not.
         """
-        if cls.is_uniform_type(kv_cache_specs):
-            block_size = next(iter(kv_cache_specs.values())).block_size
-            return cls(block_size=block_size, kv_cache_specs=kv_cache_specs)
+        if cls.is_uniform_type(kv_cache_specs, dcp_world_size):
+            specs = list(kv_cache_specs.values())
+            representative = next((s for s in specs if s.dcp_sharded), specs[0])
+            return cls(
+                block_size=representative.block_size,
+                kv_cache_specs=kv_cache_specs,
+                dcp_sharded=representative.dcp_sharded,
+            )
         else:
             return None
 
@@ -844,6 +1047,15 @@ class KVCacheTensor:
 
     size: int  # size of the KV cache tensor in bytes
     shared_by: list[str]  # layer names that share the same KV cache tensor
+    packed_members: list[str] | None = None
+    """Attention layers that split each physical block of this tensor,
+    interleaved one kernel block at a time in this order. ``None`` means at
+    most one attention layer owns each block."""
+
+    host_backed: bool = False
+    """Pinned host allocation exposed through a lifetime-owning CUDA view."""
+    physical_num_blocks: int | None = None
+    """A fixed physical state pool independent of logical history capacity."""
 
 
 @dataclass
@@ -879,6 +1091,8 @@ class KVCacheConfig:
     For models with multiple types of attention, there will be multiple groups,
     see `_get_kv_cache_config_uniform_page_size` for more details.
     """
+    device_state_blocks: int = 0
+    device_state_group_ids: tuple[int, ...] = ()
 
     @property
     def has_mamba_layers(self) -> bool:

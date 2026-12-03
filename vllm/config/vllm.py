@@ -24,6 +24,7 @@ from pydantic import ConfigDict, Field, model_validator
 
 import vllm.envs as envs
 from vllm.logger import enable_trace_function_call, init_logger
+from vllm.platforms import runtime_defaults as _platform_defaults
 from vllm.transformers_utils.runai_utils import is_runai_obj_uri
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils import random_uuid
@@ -47,7 +48,12 @@ from .parallel import ParallelConfig
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
-from .speculative import EagleModelTypes, NgramGPUTypes, SpeculativeConfig
+from .speculative import (
+    EagleModelTypes,
+    NgramGPUTypes,
+    SpeculativeConfig,
+    uses_adaptive_dflash_lookup,
+)
 from .structured_outputs import StructuredOutputsConfig
 from .utils import SupportsHash, config, replace
 from .weight_transfer import WeightTransferConfig
@@ -66,17 +72,49 @@ else:
 
 logger = init_logger(__name__)
 
-DEFAULT_V2_MODEL_RUNNER_ARCHITECTURES = frozenset({"Qwen3ForCausalLM"})
-_SM70_NOMTP_CUDAGRAPH_CAPTURE_SIZES = (1, 2, 4, 8, 16)
-
-
-def _sm70_nomtp_cudagraph_capture_sizes(max_num_seqs: int) -> list[int]:
-    max_graph_reqs = min(max(int(max_num_seqs), 1), 16)
-    capture_sizes = {
-        size for size in _SM70_NOMTP_CUDAGRAPH_CAPTURE_SIZES if size <= max_graph_reqs
+DEFAULT_V2_MODEL_RUNNER_ARCHITECTURES = frozenset(
+    {
+        "Glm5NextForCausalLM",
+        "Glm5NextForConditionalGeneration",
+        "Qwen3ForCausalLM",
+        "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
     }
-    capture_sizes.update((1, 2, max_graph_reqs))
-    return sorted(capture_sizes)
+)
+# Compatibility exports: ownership lives with model and platform adapters.
+_SM70_BATCH_GEMM_DEFAULTS = _platform_defaults._SM70_BATCH_GEMM_DEFAULTS
+_SM70_MTP_CUDAGRAPH_REQUEST_SIZES = _platform_defaults._SM70_MTP_CUDAGRAPH_REQUEST_SIZES
+_SM70_NOMTP_CUDAGRAPH_CAPTURE_SIZES = (
+    _platform_defaults._SM70_NOMTP_CUDAGRAPH_CAPTURE_SIZES
+)
+_SM70_SPECULATIVE_AUX_CUDAGRAPH_CAPTURE_SIZES = (
+    _platform_defaults._SM70_SPECULATIVE_AUX_CUDAGRAPH_CAPTURE_SIZES
+)
+_any_participating_device_is_capability = (
+    _platform_defaults._any_participating_device_is_capability
+)
+_any_participating_device_is_pre_ampere = (
+    _platform_defaults._any_participating_device_is_pre_ampere
+)
+_apply_qwen4exp_ple_cascade_defaults = (
+    _platform_defaults._apply_qwen4exp_ple_cascade_defaults
+)
+_apply_sm70_batch_gemm_defaults = _platform_defaults._apply_sm70_batch_gemm_defaults
+_apply_sm70_qwen38_disk_ple_defaults = (
+    _platform_defaults._apply_sm70_qwen38_disk_ple_defaults
+)
+_participating_cuda_device_ids = _platform_defaults._participating_cuda_device_ids
+_ple_disk_cascade_cuda_supported = _platform_defaults._ple_disk_cascade_cuda_supported
+_qwen4exp_ple_cascade_requested = _platform_defaults._qwen4exp_ple_cascade_requested
+_sm70_max_cudagraph_capture_size = _platform_defaults._sm70_max_cudagraph_capture_size
+_sm70_mtp_cudagraph_capture_sizes = _platform_defaults._sm70_mtp_cudagraph_capture_sizes
+_sm70_nomtp_cudagraph_capture_sizes = (
+    _platform_defaults._sm70_nomtp_cudagraph_capture_sizes
+)
+_sm70_speculative_cudagraph_capture_sizes = (
+    _platform_defaults._sm70_speculative_cudagraph_capture_sizes
+)
+checkpoint_kv_quant_allowed = _platform_defaults.checkpoint_kv_quant_allowed
 
 
 class OptimizationLevel(IntEnum):
@@ -149,8 +187,12 @@ def enable_allreduce_rms_fusion(cfg: "VllmConfig") -> bool:
         )
 
     sm70_gemma_tp = (
-        envs.VLLM_SM70_TP2_AR_GEMMA_RMS_FUSION
-        and cfg.parallel_config.tensor_parallel_size == 2
+        (
+            cfg.parallel_config.communication.value("gemma_rms_tp2")
+            and cfg.parallel_config.tensor_parallel_size == 2
+        )
+        # TP4 admission is checked against the active communicator by the pass.
+        or cfg.parallel_config.tensor_parallel_size == 4
     )
     if sm70_gemma_tp:
         return (
@@ -214,6 +256,86 @@ def enable_mla_dual_rms_norm_fusion(cfg: "VllmConfig") -> bool:
     from vllm._aiter_ops import check_aiter_fused_qk_rmsnorm, rocm_aiter_ops
 
     return rocm_aiter_ops.is_enabled() and check_aiter_fused_qk_rmsnorm()
+
+
+def apply_prefix_anchored_swa_constraints(cfg: "VllmConfig") -> None:
+    """Validate the model-agnostic prefix-anchored SWA engine contract."""
+    window = cfg.attention_config.prefix_anchored_decode_window
+    if window is None:
+        return
+
+    from vllm.platforms import current_platform
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    devices = _participating_cuda_device_ids(cfg)
+    if not devices or not all(
+        current_platform.is_device_capability((7, 0), device_id=device_id)
+        for device_id in devices
+    ):
+        raise ValueError(
+            "prefix_anchored_decode_window requires an NVIDIA SM70 GPU "
+            "for every participating rank"
+        )
+
+    model_config = cfg.model_config
+    if model_config is None:
+        raise ValueError("prefix_anchored_decode_window requires a model config")
+    if model_config.use_mla:
+        raise ValueError("prefix_anchored_decode_window does not support MLA attention")
+    if cfg.attention_config.use_non_causal:
+        raise ValueError(
+            "prefix_anchored_decode_window requires causal decoder attention"
+        )
+
+    cache_dtype = cfg.cache_config.cache_dtype
+    effective_cache_dtype = model_config.dtype if cache_dtype == "auto" else cache_dtype
+    if effective_cache_dtype not in (torch.float16, "float16"):
+        raise ValueError(
+            "prefix_anchored_decode_window requires an fp16 KV cache; "
+            f"got cache_dtype={cache_dtype!r} and model dtype={model_config.dtype}"
+        )
+
+    parallel_config = cfg.parallel_config
+    if (
+        parallel_config.decode_context_parallel_size != 1
+        or parallel_config.prefill_context_parallel_size != 1
+    ):
+        raise ValueError(
+            "prefix_anchored_decode_window does not support decode or prefill "
+            "context parallelism"
+        )
+    if cfg.cache_config.kv_offloading_size is not None:
+        raise ValueError(
+            "prefix_anchored_decode_window does not support KV-cache offloading"
+        )
+    if (
+        cfg.kv_transfer_config is not None
+        and cfg.kv_transfer_config.kv_connector is not None
+    ):
+        raise ValueError("prefix_anchored_decode_window does not support KV connectors")
+    if cfg.speculative_config is not None:
+        raise ValueError(
+            "prefix_anchored_decode_window does not yet support speculative decoding"
+        )
+
+    backend = cfg.attention_config.backend
+    if backend is None:
+        cfg.attention_config.backend = AttentionBackendEnum.FLASH_ATTN_V100
+        logger.info(
+            "Prefix-anchored sliding-window attention: auto-selecting the "
+            "FLASH_ATTN_V100 backend."
+        )
+    elif backend != AttentionBackendEnum.FLASH_ATTN_V100:
+        raise ValueError(
+            "prefix_anchored_decode_window requires FLASH_ATTN_V100; "
+            f"got {backend.name}"
+        )
+    if cfg.cache_config.enable_prefix_caching:
+        cfg.cache_config.enable_prefix_caching = False
+        logger.info(
+            "Prefix-anchored sliding-window attention: disabling prefix "
+            "caching (windowed decode KV is not reusable across requests)."
+        )
 
 
 OPTIMIZATION_LEVEL_00 = {
@@ -385,6 +507,23 @@ class VllmConfig:
     """Additional config for specified platform. Different platforms may
     support different configs. Make sure the configs are valid for the platform
     you are using. Contents must be hashable."""
+    sm70_acceleration_report: dict[str, Any] = Field(
+        default_factory=dict, init=False, repr=False, exclude=True
+    )
+    """Diagnostic route capabilities, excluded from the computation graph hash."""
+    sm70_auto_profile_report: dict[str, Any] = Field(
+        default_factory=dict, init=False, repr=False, exclude=True
+    )
+    """Zero-env-var SM70 auto-profile decisions, excluded from compile hash."""
+    sm70_admission_report: dict[str, Any] = Field(
+        default_factory=dict, init=False, repr=False, exclude=True
+    )
+    """Preflight hardware admission summary, excluded from compile hash."""
+    is_speculative_draft: bool = Field(default=False, repr=False, exclude=True)
+    """Internal proposer config; target release-profile requirements do not apply.
+
+    This validation scope does not affect the computation graph hash.
+    """
     instance_id: str = ""
     """The ID of the vLLM instance."""
     optimization_level: OptimizationLevel = OptimizationLevel.O2
@@ -396,7 +535,8 @@ class VllmConfig:
     performance_mode: PerformanceMode = "balanced"
     """Performance mode for runtime behavior, 'balanced' is the default.
     'interactivity' favors low end-to-end per-request latency at small batch
-    sizes (fine-grained CUDA graphs, latency-oriented kernels).
+    sizes (fine-grained CUDA graphs, latency-oriented kernels). For explicit
+    DFlash on SM70, it also selects the audited B1/q4096 capacity defaults.
     'throughput' favors aggregate tokens/sec at high concurrency (larger CUDA
     graphs, more aggressive batching, throughput-oriented kernels)."""
 
@@ -408,6 +548,11 @@ class VllmConfig:
     up to this amount of time to allow already-running requests to complete. Any
     remaining requests are aborted once the timeout is reached.
     """
+
+    runtime_default_sources: dict[str, list[dict[str, Any]]] = Field(
+        default_factory=dict, init=False
+    )
+    """Ordered initialization provenance; excluded from graph fingerprints."""
 
     def compute_hash(self) -> str:
         """
@@ -518,6 +663,28 @@ class VllmConfig:
         return hash_str
 
     @property
+    def max_concurrent_batches(self) -> int:
+        # Scheduler-side upper bound mirroring the executors'
+        # `max_concurrent_batches` (multiproc: queue depth under async
+        # scheduling, else the PP pipeline depth).
+        pp_size = self.parallel_config.pipeline_parallel_size
+        if pp_size <= 1 and self.scheduler_config.async_scheduling:
+            return max(2, self.scheduler_config.sm70_queue_depth())
+        return pp_size
+
+    @property
+    def max_in_flight_tokens(self) -> int:
+        # Upper bound on tokens that are scheduled but not yet settled (freed):
+        # every concurrent batch may hold up to a full `max_num_batched_tokens`.
+        # Recycling-aware KV cache specs (sliding-window, chunked-local,
+        # prefix-anchored SWA) reserve for this because out-of-window blocks
+        # are freed on the processed-token basis, so in-flight steps
+        # transiently keep their blocks.
+        return (
+            self.max_concurrent_batches * self.scheduler_config.max_num_batched_tokens
+        )
+
+    @property
     def num_speculative_tokens(self) -> int:
         if (
             self.speculative_config is not None
@@ -527,10 +694,67 @@ class VllmConfig:
         return 0
 
     @property
+    def num_lookahead_tokens(self) -> int:
+        """KV positions reserved beyond the target model's scheduled query."""
+        speculative_config = self.speculative_config
+        if speculative_config is None:
+            return 0
+        if speculative_config.use_dflash_family():
+            # DFlash has one anchor query plus the checkpoint-owned draft state.
+            return speculative_config.num_speculative_state_tokens() + 1
+        if speculative_config.use_eagle() or speculative_config.uses_draft_model():
+            return self.num_speculative_tokens
+        return 0
+
+    @property
     def use_v2_model_runner(self) -> bool:
         use_v2_model_runner = envs.VLLM_USE_V2_MODEL_RUNNER
+        architectures = (
+            getattr(self.model_config, "architectures", [])
+            if self.model_config is not None
+            else []
+        )
+        is_qwen4_exp = any(
+            architecture.startswith("Qwen4ExpFor") for architecture in architectures
+        )
+        is_mrv2_dflash = (
+            self.speculative_config is not None and self.speculative_config.use_dflash()
+        )
+        has_draft_vocab = (
+            self.speculative_config is not None
+            and self.speculative_config.draft_token_map is not None
+        )
+        is_mrv2_inkling2_dspark = self._is_inkling2_dspark()
         if use_v2_model_runner is not None:
+            if is_mrv2_inkling2_dspark and not use_v2_model_runner:
+                raise ValueError(
+                    "method='dspark' for Inkling2 is implemented only by Model "
+                    "Runner V2."
+                )
+            if has_draft_vocab and not use_v2_model_runner:
+                raise ValueError("draft_token_map requires Model Runner V2.")
+            if is_qwen4_exp and not use_v2_model_runner:
+                raise ValueError(
+                    "Qwen4Exp requires Model Runner V2 for its QSA ring cache "
+                    "and rollback-safe PLE n-gram context."
+                )
+            if is_mrv2_dflash and not use_v2_model_runner:
+                raise ValueError(
+                    "method='dflash' is implemented only by Model Runner V2. "
+                    "Use method='dflash_ddtree' for the retained V1 DDTree route."
+                )
             return use_v2_model_runner
+
+        # The old V1 flat-DFlash route is intentionally removed. Force every
+        # method='dflash' checkpoint through the MRV2 speculator and fail in
+        # _validate_v2_model_runner if another configured feature is unsupported.
+        if is_mrv2_dflash or has_draft_vocab or is_mrv2_inkling2_dspark:
+            return True
+
+        # The model adapter qualifies its speculative metadata, graphs and
+        # sampling contract before selecting the runner.
+        if self.kernel_config.prefer_speculative_runner(self):
+            return True
 
         if not self._is_default_v2_model_runner_model():
             return False
@@ -552,6 +776,14 @@ class VllmConfig:
 
         return True
 
+    def _is_inkling2_dspark(self) -> bool:
+        spec = self.speculative_config
+        if spec is None or spec.method != "dspark" or spec.draft_model_config is None:
+            return False
+        return getattr(spec.draft_model_config.hf_config, "model_type", None) == (
+            "inkling2_dspark"
+        )
+
     def _is_default_v2_model_runner_model(self) -> bool:
         model_config = self.model_config
         if model_config is None:
@@ -561,10 +793,17 @@ class VllmConfig:
             return False
 
         architectures = getattr(model_config, "architectures", [])
-        if not any(
+        is_default_v2_architecture = any(
             arch in DEFAULT_V2_MODEL_RUNNER_ARCHITECTURES for arch in architectures
-        ):
+        )
+        if not is_default_v2_architecture:
             return False
+
+        # Qwen4Exp is a hybrid MoE model whose QSA ring cache and PLE raw-token
+        # inputs are implemented by Model Runner V2. Its quantized checkpoint
+        # is therefore an explicit V2 route rather than a generic fallback.
+        if any(arch.startswith("Qwen4ExpFor") for arch in architectures):
+            return True
 
         return not model_config.is_moe and not model_config.is_quantized
 
@@ -740,7 +979,25 @@ class VllmConfig:
         model_config.hf_config = hf_config
         model_config.model_arch_config = model_config.get_model_arch_config()
 
-        return replace(self, model_config=model_config)
+        kernel_config = self.kernel_config
+        if (
+            kernel_config.ple_disk_cascade_active
+            or getattr(self.model_config.hf_text_config, "ple_layer_ids", None)
+            or getattr(hf_config.get_text_config(), "ple_layer_ids", None)
+            or kernel_config.sm70_sparse.active
+            or kernel_config.qsa_auto_e4m3_active
+            or getattr(hf_config.get_text_config(), "indexer_n_heads", None)
+            or getattr(hf_config.get_text_config(), "index_head_dim", None)
+        ):
+            # Model-local admission must not be reset by a derived draft config.
+            # Keep existing sharing for unrelated models.
+            kernel_config = copy.deepcopy(kernel_config)
+
+        return replace(
+            self,
+            model_config=model_config,
+            kernel_config=kernel_config,
+        )
 
     def _set_config_default(self, config_obj: Any, key: str, value: Any) -> None:
         """Set config attribute to default if not already set by user.
@@ -853,18 +1110,27 @@ class VllmConfig:
         # producing RDMA failures like IBV_WC_REM_ACCESS_ERR /
         # NIXL_ERR_REMOTE_DISCONNECT at the first inter-node KV transfer.
         # We can't enumerate every in-tree and out-of-tree connector that
-        # pins memory, so we conservatively reject the combination whenever
-        # any KV connector is configured.
+        # pins memory, so we conservatively reject the combination unless the
+        # connector explicitly opts into the VMM-safe transfer contract.
         #
         # CuMem allocator is exempt: CuMemAllocator.use_memory_pool toggles
         # expandable_segments off around its pool (see #40812), so the KV
         # cache allocated within that context lands on stable physical pages
         # even when the env var is set.
-        if "expandable_segments:True" not in os.environ.get(
-            "PYTORCH_CUDA_ALLOC_CONF", ""
-        ):
+        alloc_conf = os.environ.get(
+            "PYTORCH_CUDA_ALLOC_CONF", os.environ.get("PYTORCH_ALLOC_CONF", "")
+        )
+        if "expandable_segments:True" not in alloc_conf:
             return
         if self.model_config is not None and (self.model_config.enable_cumem_allocator):
+            return
+        if self._connector_supports_vmm_safe_transfers():
+            logger.warning_once(
+                "Allowing KV connector %s with "
+                "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True because "
+                "it implements SupportsVmmSafeTransfers.",
+                self.kv_transfer_config.kv_connector,
+            )
             return
 
         raise ValueError(
@@ -880,7 +1146,28 @@ class VllmConfig:
             "expandable_segments is automatically disabled)."
         )
 
+    def _connector_supports_vmm_safe_transfers(self) -> bool:
+        """Resolve the connector and check its explicit VMM-safety marker."""
+        from vllm.distributed.kv_transfer.kv_connector.factory import (
+            KVConnectorFactory,
+        )
+        from vllm.distributed.kv_transfer.kv_connector.v1 import (
+            supports_vmm_safe_transfers,
+        )
+
+        kv_transfer_config = self.kv_transfer_config
+        if kv_transfer_config is None:
+            return False
+
+        try:
+            connector_cls = KVConnectorFactory.get_connector_class(kv_transfer_config)
+            return supports_vmm_safe_transfers(connector_cls)
+        except (ValueError, AttributeError, ImportError, TypeError):
+            return False
+
     def __post_init__(self):
+        from vllm.platforms import current_platform
+
         """Verify configs are valid & consistent with each other."""
 
         # To give each torch profile run a unique instance name.
@@ -912,7 +1199,98 @@ class VllmConfig:
         if self.performance_mode != "balanced":
             logger.info_once("Performance mode set to '%s'.", self.performance_mode)
 
+        if (
+            self.cache_config.cache_dtype_from_checkpoint
+            and not checkpoint_kv_quant_allowed(self)
+        ):
+            logger.info_once(
+                "Ignoring the checkpoint's KV-cache quantization directive (%s): "
+                "a participating device is Volta or Turing, which has no FP8 "
+                "hardware, so the KV cache keeps the model dtype. Pass "
+                "--kv-cache-dtype explicitly to override.",
+                self.cache_config.cache_dtype,
+            )
+            self.cache_config.cache_dtype = "auto"
+            self.cache_config.cache_dtype_from_checkpoint = False
+
+        from vllm.models.qwen4_exp.common.kv_policy import (
+            resolve_qsa_auto_e4m3,
+            resolve_qsa_auto_int8,
+        )
+
+        if resolve_qsa_auto_int8(self):
+            logger.info_once(
+                "Defaulting SM70 QSA main KV storage to per-token-head INT8 "
+                "(int8_per_token_head); pass --kv-cache-dtype explicitly to "
+                "override."
+            )
+        elif resolve_qsa_auto_e4m3(self):
+            logger.info_once(
+                "Defaulting calibrated QSA main KV storage to E4M3; "
+                "activations and recurrent states retain their precision."
+            )
+
         self.try_verify_and_update_config()
+        # Models may have supplied their own DCP defaults above; anything still
+        # unset falls back to the stock ones.
+        self.parallel_config.set_dcp_defaults()
+
+        self.kernel_config.resolve_speculative_defaults(self)
+
+        if self.kernel_config.resolve_attention_history(self):
+            policy = self.kernel_config
+            logger.info_once(
+                "QSA history KV enabled: target %s / draft %s history in %s, "
+                "%d device hot tokens per layer and FP16 staging; active "
+                "recurrent states stay on GPU.",
+                policy.qsa_host_kv_dtype,
+                policy.qsa_host_kv_draft_dtype,
+                "device memory"
+                if policy.qsa_host_kv_device_reference
+                else "pinned host memory",
+                policy.qsa_host_kv_hot_tokens,
+            )
+            max_len = self.model_config.max_model_len if self.model_config else 0
+            if (
+                not policy.qsa_host_kv_device_reference
+                and policy.qsa_host_kv_hot_tokens < max_len
+            ):
+                # Measured with TP4: with 8192 hot tokens a
+                # 30K-token prefill took 101 s; with 32768 it took 17 s.
+                logger.warning_once(
+                    "qsa_host_kv_hot_tokens=%d is below max_model_len=%d: "
+                    "prompts longer than the hot cache re-stage host history "
+                    "per query tile and prefill becomes superlinear. Set "
+                    "kernel_config.qsa_host_kv_hot_tokens to at least the "
+                    "longest expected context (1 KiB/token/layer of GPU memory).",
+                    policy.qsa_host_kv_hot_tokens,
+                    max_len,
+                )
+
+        from vllm.model_executor.models.config import (
+            sm70_dflash2_nvfp4_qualified,
+            sm70_flash_next_batch_qualified,
+        )
+
+        self.kernel_config.resolve_sm70_rmsnorm_gated(
+            qualified=(
+                _is_sm70_qwen38_decode_compile_contract(
+                    self.model_config, self.speculative_config, self.parallel_config
+                )
+                and sm70_flash_next_batch_qualified(self)
+            )
+        )
+        self.kernel_config.capture_provider_inputs()
+        self.kernel_config.sm70_nvfp4.resolve(
+            qualified=sm70_dflash2_nvfp4_qualified(self),
+            active=False,
+            enforce_eager=(
+                self.model_config is not None and self.model_config.enforce_eager
+            ),
+            kv_cache_memory_bytes=self.cache_config.kv_cache_memory_bytes,
+        )
+        if self.model_config is not None and self.model_config.quantization == "awq":
+            self.kernel_config.sm70_awq.resolve()
 
         if self.model_config is not None:
             self.model_config.verify_with_parallel_config(self.parallel_config)
@@ -946,6 +1324,8 @@ class VllmConfig:
 
         if self.lora_config is not None:
             self.lora_config.verify_with_model_config(self.model_config)
+
+        apply_prefix_anchored_swa_constraints(self)
 
         if (
             self.mamba_config.enable_stochastic_rounding
@@ -993,11 +1373,23 @@ class VllmConfig:
             and self.speculative_config.use_dflash_ddtree()
             and not self.speculative_config.ddtree_disable_tree_verify
         )
+        adaptive_dflash_lookup = bool(
+            self.speculative_config is not None
+            and uses_adaptive_dflash_lookup(self.speculative_config)
+            and self.speculative_config.sm70_dflash2.lookup.resolve_adaptive()
+        )
 
         if self.scheduler_config.async_scheduling:
             # Async scheduling explicitly enabled, hard fail any incompatibilities.
             # Currently, async scheduling only support eagle speculative
             # decoding.
+            if adaptive_dflash_lookup:
+                raise ValueError(
+                    "Async scheduling fixes the DFlash2 proposal width at its "
+                    "configured maximum and is incompatible with adaptive q8/q16 "
+                    "lookup verification. Disable async scheduling or set "
+                    "VLLM_DFLASH2_LOOKUP_ADAPTIVE=0 to use fixed q16 verification."
+                )
             if dflash_ddtree_tree_verify:
                 raise ValueError(
                     "Async scheduling is not compatible with dflash_ddtree "
@@ -1034,6 +1426,13 @@ class VllmConfig:
                 # impacts performance of pooling models, so we disable by default.
                 logger.debug(
                     "Disabling asynchronous scheduling by default for pooling model."
+                )
+                self.scheduler_config.async_scheduling = False
+            elif adaptive_dflash_lookup:
+                logger.warning_once(
+                    "Disabling asynchronous scheduling because adaptive DFlash2 "
+                    "lookup verification must return a per-step q8/q16 width to "
+                    "the scheduler."
                 )
                 self.scheduler_config.async_scheduling = False
             elif dflash_ddtree_tree_verify:
@@ -1123,459 +1522,7 @@ class VllmConfig:
                 "VLLM_WORKER_MULTIPROC_METHOD set to spawn"
             )
 
-        from vllm.platforms import current_platform
-
-        if (
-            self.model_config is not None
-            and self.scheduler_config.enable_chunked_prefill
-            and self.model_config.dtype == torch.float32
-            and current_platform.get_device_capability() == (7, 5)
-        ):
-            logger.warning_once(
-                "Turing devices tensor cores do not support float32 matmul. "
-                "To workaround this limitation, vLLM will set 'ieee' input "
-                "precision for chunked prefill triton kernels."
-            )
-
-        if envs.VLLM_SM70_USE_BREAKABLE_CUDAGRAPH:
-            if current_platform.is_cuda() and current_platform.is_device_capability(
-                (7, 0)
-            ):
-                if "VLLM_USE_BREAKABLE_CUDAGRAPH" not in os.environ:
-                    os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "1"
-                    logger.info_once(
-                        "Auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1 because "
-                        "VLLM_SM70_USE_BREAKABLE_CUDAGRAPH=1 was requested on "
-                        "SM70/V100. Set VLLM_USE_BREAKABLE_CUDAGRAPH=0 to opt "
-                        "out."
-                    )
-                elif os.environ.get("VLLM_USE_BREAKABLE_CUDAGRAPH") == "0":
-                    logger.warning_once(
-                        "VLLM_SM70_USE_BREAKABLE_CUDAGRAPH=1 was requested on "
-                        "SM70/V100, but explicit VLLM_USE_BREAKABLE_CUDAGRAPH=0 "
-                        "takes precedence."
-                    )
-            else:
-                logger.warning_once(
-                    "Ignoring VLLM_SM70_USE_BREAKABLE_CUDAGRAPH=1 because the "
-                    "current platform is not SM70/V100."
-                )
-
-        if self.model_config is not None and self.model_config.enforce_eager:
-            logger.warning(
-                "Enforce eager set, disabling torch.compile and CUDAGraphs. "
-                "This is equivalent to setting -cc.mode=none -cc.cudagraph_mode=none"
-            )
-            self.compilation_config.mode = CompilationMode.NONE
-            self.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-
-        if os.environ.get("TORCH_COMPILE_DISABLE") == "1":
-            logger.warning(
-                "TORCH_COMPILE_DISABLE is set, disabling torch.compile. "
-                "This is equivalent to setting -cc.mode=none"
-            )
-            self.compilation_config.mode = CompilationMode.NONE
-
-        # DeepSeek V4's model classes don't carry @support_torch_compile —
-        # the breakable cudagraph is the supported PIECEWISE path. Auto-enable
-        # it unless the user has explicitly opted out via the env var.
-        if (
-            self.model_config is not None
-            and "VLLM_USE_BREAKABLE_CUDAGRAPH" not in os.environ
-            and any(
-                a in ("DeepseekV4ForCausalLM", "DeepSeekV4MTPModel")
-                for a in self.model_config.architectures
-            )
-        ):
-            os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "1"
-            logger.info_once(
-                "Auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1 for DeepSeek V4. "
-                "Set VLLM_USE_BREAKABLE_CUDAGRAPH=0 to opt out."
-            )
-
-        if envs.VLLM_USE_BREAKABLE_CUDAGRAPH:
-            logger.warning_once(
-                "VLLM_USE_BREAKABLE_CUDAGRAPH is set, disabling vLLM's "
-                "torch.compile pipeline. Equivalent to -cc.mode=none."
-            )
-            self.compilation_config.mode = CompilationMode.NONE
-
-        sm70_compile_disabled_by_user = (
-            (self.model_config is not None and self.model_config.enforce_eager)
-            or os.environ.get("TORCH_COMPILE_DISABLE") == "1"
-            or envs.VLLM_USE_BREAKABLE_CUDAGRAPH
-        )
-        sm70_no_compile_decode_graph_requested = (
-            envs.VLLM_SM70_FLASH_V100_DECODE_GRAPH_NO_COMPILE
-        )
-        sm70_fp8_kv_requested = str(self.cache_config.cache_dtype).startswith("fp8")
-
-        if (
-            self.model_config is not None
-            and self.model_config.quantization == "fp8"
-            and self.model_config.is_moe
-            and self.parallel_config.tensor_parallel_size <= 2
-            and sm70_fp8_kv_requested
-            and current_platform.is_cuda()
-            and current_platform.is_device_capability((7, 0))
-            and envs.VLLM_SM70_FP8_DEQUANT_FALLBACK
-            and envs.use_sm70_turbomind(envs.VLLM_SM70_FP8_TURBOMIND)
-            and "VLLM_SM70_FP8_MOE_DEQUANT_FALLBACK" not in os.environ
-        ):
-            os.environ["VLLM_SM70_FP8_MOE_DEQUANT_FALLBACK"] = "0"
-            logger.info_once(
-                "Auto-setting VLLM_SM70_FP8_MOE_DEQUANT_FALLBACK=0 for "
-                "SM70 FP8 MoE with explicit FP8 KV cache on TP<=2. This keeps "
-                "dense FP8 TurboMind enabled and uses the native SM70 FP8 MoE "
-                "route to avoid the fp16 expert dequant fallback memory cliff. "
-                "Set VLLM_SM70_FP8_MOE_DEQUANT_FALLBACK explicitly to override."
-            )
-
-        if (
-            self.model_config is not None
-            and self.model_config.quantization == "fp8"
-            and self.model_config.is_moe
-            and current_platform.is_cuda()
-            and current_platform.is_device_capability((7, 0))
-            and envs.VLLM_SM70_FP8_DEQUANT_FALLBACK
-            and envs.VLLM_SM70_FP8_MOE_DEQUANT_FALLBACK
-            and not envs.use_sm70_turbomind(envs.VLLM_SM70_FP8_TURBOMIND)
-            and not envs.force_sm70_marlin()
-            and "VLLM_SM70_FP8_TURBOMIND" not in os.environ
-        ):
-            os.environ["VLLM_SM70_FP8_TURBOMIND"] = "0"
-            logger.info_once(
-                "Auto-setting VLLM_SM70_FP8_TURBOMIND=0 for SM70 FP8 MoE "
-                "0.0.3 dense dequant fallback lane. Set "
-                "VLLM_SM70_FP8_TURBOMIND explicitly to override."
-            )
-
-        attention_backend = self.attention_config.backend
-        attention_backend_name = getattr(attention_backend, "name", attention_backend)
-        sm70_flash_v100_backend = (
-            attention_backend is None
-            or attention_backend_name in ("FLASH_ATTN_V100", "FLASHINFER_SM70")
-        )
-        sm70_flash_v100_baseline = (
-            current_platform.is_cuda()
-            and current_platform.is_device_capability((7, 0))
-            and envs.VLLM_SM70_FLASH_ATTN_V100
-            and sm70_flash_v100_backend
-        )
-        if sm70_flash_v100_baseline:
-            if (
-                self.model_config is not None
-                and self.model_config.multimodal_config is not None
-                and not self.model_config.multimodal_config.language_model_only
-            ):
-                from .multimodal import ImageDummyOptions, VideoDummyOptions
-
-                limit_per_prompt = self.model_config.multimodal_config.limit_per_prompt
-                if not limit_per_prompt:
-                    limit_per_prompt.update(
-                        {
-                            "image": ImageDummyOptions(
-                                count=1, width=None, height=None
-                            ),
-                            "video": VideoDummyOptions(
-                                count=0,
-                                num_frames=None,
-                                width=None,
-                                height=None,
-                            ),
-                        }
-                    )
-                    logger.info_once(
-                        "Using SM70 Flash-V100 multimodal default: image=1, "
-                        "video=0. Set --limit-mm-per-prompt to override."
-                    )
-                elif "video" not in limit_per_prompt:
-                    limit_per_prompt["video"] = VideoDummyOptions(
-                        count=0,
-                        num_frames=None,
-                        width=None,
-                        height=None,
-                    )
-                    logger.info_once(
-                        "Using SM70 Flash-V100 multimodal default: video=0 "
-                        "for partial --limit-mm-per-prompt override."
-                    )
-            if (
-                envs.VLLM_FLASH_V100_BFLA_PREFILL
-                and self.model_config is not None
-                and "VLLM_FLASH_V100_BFLA_KEEP_RATIO" not in os.environ
-            ):
-                hf_text_config = self.model_config.hf_text_config
-                num_attention_heads = getattr(
-                    hf_text_config, "num_attention_heads", None
-                )
-                num_key_value_heads = getattr(
-                    hf_text_config, "num_key_value_heads", num_attention_heads
-                )
-                head_dim = getattr(hf_text_config, "head_dim", None)
-                if (
-                    num_attention_heads == 24
-                    and num_key_value_heads == 4
-                    and head_dim == 256
-                ):
-                    os.environ["VLLM_FLASH_V100_BFLA_KEEP_RATIO"] = "0.10"
-                    logger.info_once(
-                        "Auto-setting VLLM_FLASH_V100_BFLA_KEEP_RATIO=0.10 "
-                        "for the SM70 Flash-V100 BFLA Qwen3.5/3.6-27B "
-                        "attention shape. Set it explicitly to override."
-                    )
-            sm70_baseline_env_defaults = {
-                "VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE": "1",
-                "VLLM_SM70_GDN_KKT_SCHEDULE": "1",
-                "VLLM_SM70_GDN_DELTA_H_SCHEDULE": "1",
-                "VLLM_SM70_GDN_CHUNK_O_SCHEDULE": "1",
-                "VLLM_SM70_FLA_RECURRENT_SCHEDULE": "1",
-                "VLLM_SM70_FUSED_SIGMOID_GATING_SCHED": "1",
-                "VLLM_SM70_GEMMA_RMS_NORM_COMPILE_NATIVE": "1",
-                "VLLM_SM70_GDN_DECODE_FLASHQLA": "1",
-            }
-            if (
-                not sm70_compile_disabled_by_user
-                and not sm70_no_compile_decode_graph_requested
-            ):
-                sm70_baseline_env_defaults[
-                    "VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH"
-                ] = "1"
-            elif "VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH" not in os.environ:
-                logger.info_once(
-                    "Not auto-setting "
-                    "VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH=1 for the "
-                    "SM70 Flash-V100 baseline because no-compile decode graph "
-                    "is requested or compile was explicitly disabled."
-                )
-            for env_name, env_value in sm70_baseline_env_defaults.items():
-                if env_name not in os.environ:
-                    os.environ[env_name] = env_value
-                    logger.info_once(
-                        "Auto-setting %s=%s for the SM70 Flash-V100 "
-                        "baseline. Set it explicitly to override.",
-                        env_name,
-                        env_value,
-                    )
-
-        sm70_flash_0dot3_compile_graph = envs.VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH
-        sm70_flash_no_compile_graph = (
-            envs.VLLM_SM70_FLASH_V100_DECODE_GRAPH_NO_COMPILE
-            and not sm70_flash_0dot3_compile_graph
-        )
-        sm70_flash_no_compile_graph_explicit = (
-            "VLLM_SM70_FLASH_V100_DECODE_GRAPH_NO_COMPILE" in os.environ
-        )
-        if sm70_flash_0dot3_compile_graph:
-            if sm70_compile_disabled_by_user:
-                logger.warning_once(
-                    "Ignoring VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH=1 "
-                    "because enforce_eager, TORCH_COMPILE_DISABLE, or "
-                    "VLLM_USE_BREAKABLE_CUDAGRAPH explicitly disables the "
-                    "compile path."
-                )
-            elif (
-                current_platform.is_cuda()
-                and current_platform.is_device_capability((7, 0))
-                and envs.VLLM_SM70_FLASH_ATTN_V100
-            ):
-                self.compilation_config.mode = CompilationMode.VLLM_COMPILE
-                self.compilation_config.cudagraph_mode = (
-                    CUDAGraphMode.FULL_AND_PIECEWISE
-                )
-                if self.compilation_config.cudagraph_capture_sizes is None:
-                    cudagraph_capture_sizes = _sm70_nomtp_cudagraph_capture_sizes(
-                        self.scheduler_config.max_num_seqs
-                    )
-                    if (
-                        self.speculative_config is not None
-                        and self.speculative_config.num_speculative_tokens
-                    ):
-                        cudagraph_capture_sizes = (
-                            [1, 2, 4, 8, 9, 18]
-                            if self.parallel_config.tensor_parallel_size >= 4
-                            else [1, 2, 4, 8, 9]
-                        )
-                        decode_query_len = (
-                            self.speculative_config.num_speculative_state_tokens() + 1
-                        )
-                        smallq_env = "VLLM_FLASH_V100_SMALLQ_DECODE_MAX_Q"
-                        if (
-                            smallq_env not in os.environ
-                            and decode_query_len
-                            > envs.VLLM_FLASH_V100_SMALLQ_DECODE_MAX_Q
-                        ):
-                            os.environ[smallq_env] = str(decode_query_len)
-                            logger.info_once(
-                                "Auto-setting %s=%s so SM70 Flash-V100 "
-                                "speculative verifier graph capture uses the "
-                                "graph-safe small-query decode branch.",
-                                smallq_env,
-                                decode_query_len,
-                            )
-                        max_graph_reqs = (
-                            4 if self.parallel_config.tensor_parallel_size >= 4 else 1
-                        )
-                        max_graph_reqs = min(
-                            max(int(self.scheduler_config.max_num_seqs), 1),
-                            max_graph_reqs,
-                        )
-                        cudagraph_capture_sizes = sorted(
-                            set(cudagraph_capture_sizes)
-                            | {
-                                decode_query_len * num_reqs
-                                for num_reqs in range(1, max_graph_reqs + 1)
-                            }
-                        )
-                        logger.info_once(
-                            "Using SM70 speculative verifier cudagraph shapes "
-                            "%sx1..%s for Flash-V100 compile graph.",
-                            decode_query_len,
-                            max_graph_reqs,
-                        )
-                    elif cudagraph_capture_sizes != [1, 2]:
-                        logger.info_once(
-                            "Using SM70 no-MTP decode cudagraph request shapes %s.",
-                            tuple(cudagraph_capture_sizes),
-                        )
-                    self.compilation_config.cudagraph_capture_sizes = (
-                        cudagraph_capture_sizes
-                    )
-                if self.compilation_config.max_cudagraph_capture_size is None:
-                    self.compilation_config.max_cudagraph_capture_size = max(
-                        self.compilation_config.cudagraph_capture_sizes
-                    )
-                if self.compilation_config.use_inductor_graph_partition is None:
-                    self.compilation_config.use_inductor_graph_partition = False
-                self.kernel_config.ir_op_priority.rms_norm = [
-                    "vllm_c",
-                    "native",
-                ]
-                self.kernel_config.ir_op_priority.fused_add_rms_norm = [
-                    "vllm_c",
-                    "native",
-                ]
-                logger.info_once(
-                    "Using vllm_c RMSNorm priority for SM70 Flash-V100 "
-                    "0.0.3 compile graph quality parity."
-                )
-                if envs.VLLM_SM70_FLASH_V100_0DOT3_ELIMINATE_NOOPS:
-                    self.compilation_config.pass_config.eliminate_noops = True
-                    logger.info_once(
-                        "Using eliminate_noops=True for SM70 Flash-V100 "
-                        "0.0.3 compile graph parity."
-                    )
-                if "VLLM_MQ_BROADCASTER_MAX_CHUNKS" not in os.environ:
-                    os.environ["VLLM_MQ_BROADCASTER_MAX_CHUNKS"] = "64"
-                    logger.info_once(
-                        "Auto-setting VLLM_MQ_BROADCASTER_MAX_CHUNKS=64 for "
-                        "SM70 Flash-V100 0.0.3 compile graph startup."
-                    )
-                if "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS" not in os.environ:
-                    os.environ["VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS"] = "0"
-                    logger.info_once(
-                        "Auto-setting VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0 "
-                        "for SM70 Flash-V100 0.0.3 compile graph startup."
-                    )
-                if "VLLM_SM70_LM_HEAD_TOP1" not in os.environ:
-                    os.environ["VLLM_SM70_LM_HEAD_TOP1"] = "0"
-                    logger.info_once(
-                        "Auto-setting VLLM_SM70_LM_HEAD_TOP1=0 for SM70 "
-                        "Flash-V100 0.0.3 compile graph quality parity; "
-                        "greedy decode keeps the local-logits top1 shortcut."
-                    )
-                if "VLLM_USE_AOT_COMPILE" not in os.environ:
-                    os.environ["VLLM_USE_AOT_COMPILE"] = "1"
-                    logger.info_once(
-                        "Auto-setting VLLM_USE_AOT_COMPILE=1 for SM70 "
-                        "Flash-V100 0.0.3 compile graph quality parity."
-                    )
-                elif os.environ.get("VLLM_USE_AOT_COMPILE") == "0":
-                    logger.warning_once(
-                        "VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH=1 with "
-                        "explicit VLLM_USE_AOT_COMPILE=0 is a diagnostic-only "
-                        "configuration: regular torch.compile reproduced "
-                        "deterministic greedy token drift."
-                    )
-                if envs.VLLM_SM70_ALLOW_COMPILE_CACHE_FOR_PROFILING:
-                    logger.warning_once(
-                        "VLLM_SM70_ALLOW_COMPILE_CACHE_FOR_PROFILING=1: "
-                        "leaving VLLM_DISABLE_COMPILE_CACHE unset for "
-                        "diagnostic profiling. This reuses compile artifacts "
-                        "and is not a quality-parity baseline."
-                    )
-                elif "VLLM_DISABLE_COMPILE_CACHE" not in os.environ:
-                    os.environ["VLLM_DISABLE_COMPILE_CACHE"] = "1"
-                    logger.info_once(
-                        "Auto-setting VLLM_DISABLE_COMPILE_CACHE=1 for SM70 "
-                        "Flash-V100 0.0.3 compile graph quality parity; "
-                        "decode throughput is preserved, but AOT artifact "
-                        "reload stays disabled until its token drift is fixed."
-                    )
-                elif os.environ.get("VLLM_DISABLE_COMPILE_CACHE") == "0":
-                    logger.warning_once(
-                        "VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH=1 with "
-                        "explicit VLLM_DISABLE_COMPILE_CACHE=0 is a "
-                        "diagnostic-only configuration: cached AOT artifact "
-                        "reload reproduced deterministic greedy token drift."
-                    )
-                self.compilation_config.inductor_compile_config["combo_kernels"] = True
-                self.compilation_config.inductor_compile_config[
-                    "benchmark_combo_kernel"
-                ] = True
-                logger.info_once(
-                    "Using combo_kernels=True and benchmark_combo_kernel=True "
-                    "for SM70 Flash-V100 0.0.3 compile graph quality parity."
-                )
-                logger.info_once(
-                    "Using SM70 Flash-V100 0.0.3 compile CUDA graph policy: "
-                    "mode=VLLM_COMPILE, cudagraph_mode=FULL_AND_PIECEWISE, "
-                    "capture_sizes=%s.",
-                    tuple(self.compilation_config.cudagraph_capture_sizes),
-                )
-            else:
-                logger.warning_once(
-                    "Ignoring VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH=1 "
-                    "because the current platform is not SM70 CUDA or "
-                    "VLLM_SM70_FLASH_ATTN_V100 is disabled."
-                )
-        if sm70_flash_no_compile_graph:
-            if self.model_config is not None and self.model_config.enforce_eager:
-                logger.warning_once(
-                    "Ignoring VLLM_SM70_FLASH_V100_DECODE_GRAPH_NO_COMPILE=1 "
-                    "because enforce_eager disables CUDA graphs."
-                )
-            elif (
-                current_platform.is_cuda()
-                and current_platform.is_device_capability((7, 0))
-                and envs.VLLM_SM70_FLASH_ATTN_V100
-            ):
-                capture_size = max(
-                    1,
-                    envs.VLLM_SM70_FLASH_V100_DECODE_GRAPH_CAPTURE_SIZE,
-                )
-                self.compilation_config.mode = CompilationMode.NONE
-                self.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
-                if self.compilation_config.max_cudagraph_capture_size is None:
-                    self.compilation_config.max_cudagraph_capture_size = capture_size
-                if self.compilation_config.cudagraph_capture_sizes is None:
-                    self.compilation_config.cudagraph_capture_sizes = list(
-                        range(1, capture_size + 1)
-                    )
-                logger.info_once(
-                    "Using SM70 Flash-V100 no-compile decode CUDA graph "
-                    "policy: mode=NONE, cudagraph_mode=FULL_DECODE_ONLY, "
-                    "capture_size=%d.",
-                    capture_size,
-                )
-            else:
-                if sm70_flash_no_compile_graph_explicit:
-                    logger.warning_once(
-                        "Ignoring "
-                        "VLLM_SM70_FLASH_V100_DECODE_GRAPH_NO_COMPILE=1 "
-                        "because the current platform is not SM70 CUDA or "
-                        "VLLM_SM70_FLASH_ATTN_V100 is disabled."
-                    )
+        defaults = current_platform.apply_runtime_policy_defaults(self)
 
         if self.compilation_config.backend == "eager" or (
             self.compilation_config.mode is not None
@@ -1602,8 +1549,8 @@ class VllmConfig:
                 self.model_config is not None
                 and self.model_config.quantization == "fp8"
                 and current_platform.is_cuda()
-                and current_platform.is_device_capability((7, 0))
-                and envs.use_sm70_turbomind(envs.VLLM_SM70_FP8_TURBOMIND)
+                and _any_participating_device_is_capability(self, (7, 0))
+                and self.kernel_config.sm70_fp8.enabled
             )
 
         # Enable quant_fp8 CUDA ops (TODO disable in follow up)
@@ -1614,6 +1561,15 @@ class VllmConfig:
             custom_ops = self.compilation_config.custom_ops
             if "-quant_fp8" not in custom_ops:
                 custom_ops.append("+quant_fp8")
+
+        if self.model_config is not None and _qwen4exp_ple_cascade_requested(
+            self, defaults=defaults
+        ):
+            _apply_qwen4exp_ple_cascade_defaults(self.parallel_config)
+            logger.info_once(
+                "Qwen4Exp PLE overflow cascade: the PLE offload worker reads the "
+                "rows beyond the resident tiers from the mapped checkpoint."
+            )
 
         current_platform.apply_config_platform_defaults(self)
 
@@ -1655,7 +1611,7 @@ class VllmConfig:
         if (
             self.compilation_config.cudagraph_mode.requires_piecewise_compilation()
             and self.compilation_config.mode != CompilationMode.VLLM_COMPILE
-            and not envs.VLLM_USE_BREAKABLE_CUDAGRAPH
+            and not self.compilation_config.runtime.breakable
         ):
             logger.info(
                 "Cudagraph mode %s is not compatible with compilation mode %s."
@@ -1738,6 +1694,22 @@ class VllmConfig:
                     self.compilation_config.cudagraph_mode = (
                         CUDAGraphMode.FULL_DECODE_ONLY
                     )
+
+            # Prefix-anchored sliding-window attention: full-graph capture
+            # bakes attention metadata that carries no per-request anchor
+            # lengths, so the anchored decode-window mask cannot run inside a
+            # full cudagraph. Piecewise graphs keep attention outside capture.
+            if (
+                self.attention_config.prefix_anchored_decode_window is not None
+                and self.compilation_config.cudagraph_mode.has_full_cudagraphs()
+            ):
+                logger.info(
+                    "Prefix-anchored sliding-window attention does not "
+                    "support full cudagraphs. Overriding cudagraph_mode "
+                    "from %s to PIECEWISE.",
+                    self.compilation_config.cudagraph_mode.name,
+                )
+                self.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
 
             # Check if KV connector requires PIECEWISE mode for CUDA graphs
             if (
@@ -1831,6 +1803,32 @@ class VllmConfig:
                 "to True to enable."
             )
         current_platform.check_and_update_config(self)
+        from vllm.config.policy_defaults import finalize_runtime_policy_hashes
+
+        finalize_runtime_policy_hashes(self)
+        from vllm.config.sm70_moe import bind_moe_diagnostics
+
+        bind_moe_diagnostics(
+            self.kernel_config, self.observability_config.runtime_trace
+        )
+        self.kernel_config.resolve_gdn(
+            self.model_config,
+            self.additional_config,
+            self.speculative_config,
+            self.parallel_config,
+        )
+        if self.speculative_config is not None:
+            self.speculative_config.resolve_execution_policy()
+
+            self.speculative_config.bind_diagnostic_output(
+                self.observability_config.runtime_trace.sampling.value("alignment")
+                if self.speculative_config.method == "dspark"
+                and self.speculative_config.dspark_confidence_threshold <= 0.0
+                else False
+            )
+        if self.kernel_config.gdn.resolved:
+            self.observability_config.gdn_profile.resolve()
+            self.observability_config.gdn_state.resolve()
 
         if self.use_v2_model_runner:
             self._validate_v2_model_runner()
@@ -1891,7 +1889,7 @@ class VllmConfig:
             if self.compilation_config.cudagraph_mode.requires_piecewise_compilation():
                 assert (
                     self.compilation_config.mode == CompilationMode.VLLM_COMPILE
-                    or envs.VLLM_USE_BREAKABLE_CUDAGRAPH
+                    or self.compilation_config.runtime.breakable
                 ), (
                     "Compilation mode should be CompilationMode.VLLM_COMPILE "
                     "when cudagraph_mode piecewise cudagraphs is used, "
@@ -2064,7 +2062,7 @@ class VllmConfig:
         """
         if self.speculative_config is not None:
             scheduled_token_delta = (
-                self.speculative_config.max_num_new_slots_for_drafting
+                self.speculative_config.max_num_new_target_slots_for_drafting
                 * self.scheduler_config.max_num_seqs
             )
             max_num_batched_tokens = self.scheduler_config.max_num_batched_tokens
@@ -2082,7 +2080,10 @@ class VllmConfig:
                     " to accommodate the additional draft token slots, or decrease"
                     " num_speculative_tokens or max_num_seqs."
                 )
-            if self.scheduler_config.max_num_scheduled_tokens < 8192:
+            if (
+                scheduled_token_delta > 0
+                and self.scheduler_config.max_num_scheduled_tokens < 8192
+            ):
                 logger.warning_once(
                     "max_num_scheduled_tokens is set to"
                     f" {self.scheduler_config.max_num_scheduled_tokens} based on"
@@ -2094,7 +2095,7 @@ class VllmConfig:
 
             max_num_scheduled_tokens = self.scheduler_config.max_num_scheduled_tokens
             if max_num_batched_tokens < max_num_scheduled_tokens + (
-                self.speculative_config.max_num_new_slots_for_drafting
+                self.speculative_config.max_num_new_target_slots_for_drafting
                 * self.scheduler_config.max_num_seqs
             ):
                 raise ValueError(
@@ -2191,7 +2192,7 @@ class VllmConfig:
                 # sort to make sure the sizes are in ascending order
                 cudagraph_capture_sizes.sort()
             else:
-                use_dense_sm70_cudagraph = envs.VLLM_SM70_DENSE_CUDAGRAPH_CAPTURE
+                use_dense_sm70_cudagraph = self.compilation_config.runtime.dense_capture
                 if use_dense_sm70_cudagraph:
                     from vllm.platforms import current_platform
 
@@ -2290,6 +2291,9 @@ class VllmConfig:
 
         # complete the remaining process.
         self.compilation_config.post_init_cudagraph_sizes()
+        from vllm.sm70_profiles.acceleration import log_and_validate
+
+        log_and_validate(self)
 
     def _set_compile_ranges(self):
         """
@@ -2302,17 +2306,16 @@ class VllmConfig:
         compile_range_end = self.scheduler_config.max_num_batched_tokens
         if (
             compile_range_end is not None
-            and envs.VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH
-            and envs.VLLM_SM70_FLASH_V100_0DOT3_DECODE_ONLY_CAPTURE
+            and compilation_config.runtime.compile_graph
             and compilation_config.mode == CompilationMode.VLLM_COMPILE
             and compilation_config.cudagraph_mode == CUDAGraphMode.FULL_AND_PIECEWISE
         ):
-            # FULL decode capture can enter the compiled piecewise wrapper with
+            # FULL capture can enter the compiled piecewise wrapper with
             # max_num_batched_tokens + one decode token. Keep scheduler capacity
             # unchanged, but allow the wrapper to select a compiled range.
             compile_range_end += 1
             logger.info_once(
-                "Extending SM70 Flash-V100 0.0.3 decode-only compile range "
+                "Extending SM70 Flash-V100 0.0.3 compile range "
                 "endpoint to %d for CUDA graph capture.",
                 compile_range_end,
             )
@@ -2396,6 +2399,22 @@ class VllmConfig:
         compilation_config.compile_ranges_endpoints = sorted(
             computed_compile_ranges_endpoints
         )
+
+    def apply_model_runtime_defaults(self, defaults, phase: str, *, is_sm70: bool):
+        from vllm.model_executor.models.config import (
+            MODELS_CONFIG_MAP,
+            VerifyAndUpdateConfig,
+        )
+
+        architecture = getattr(self.model_config, "architecture", None)
+        adapter = MODELS_CONFIG_MAP.get(architecture or "", VerifyAndUpdateConfig)
+        previous_phase = defaults.phase
+        try:
+            return adapter.apply_runtime_defaults(
+                self, defaults, phase, is_sm70=is_sm70
+            )
+        finally:
+            defaults.phase = previous_phase
 
     def try_verify_and_update_config(self):
         if self.model_config is None:
@@ -2505,13 +2524,6 @@ class VllmConfig:
         model_config = self.model_config
         speculative_config = self.speculative_config
 
-        if (
-            model_config is not None
-            and model_config.has_inner_state
-            and self.cache_config.mamba_cache_mode == "align"
-        ):
-            unsupported.append("hybrid/mamba models with align cache mode")
-
         if self.parallel_config.prefill_context_parallel_size > 1:
             unsupported.append("prefill context parallelism")
 
@@ -2528,11 +2540,24 @@ class VllmConfig:
             # TODO: ngram / ngram_gpu are not supported by the v2 model runner yet
             if speculative_config.method in ("ngram", "ngram_gpu"):
                 unsupported.append("ngram/ngram_gpu speculative decoding")
-            elif speculative_config.method not in ("eagle", "eagle3", "mtp"):
+            elif (
+                speculative_config.method
+                not in (
+                    "eagle",
+                    "eagle3",
+                    "mtp",
+                    "dflash",
+                )
+                and not self._is_inkling2_dspark()
+            ):
                 unsupported.append(f"speculative method '{speculative_config.method}'")
 
             # V2 EagleSpeculator does not support parallel_drafting (required by PEagle)
-            if speculative_config.parallel_drafting:
+            if (
+                speculative_config.parallel_drafting
+                and speculative_config.method != "dflash"
+                and not self._is_inkling2_dspark()
+            ):
                 unsupported.append("parallel drafting for speculative decoding")
 
             if (
@@ -2540,7 +2565,6 @@ class VllmConfig:
                 and self.parallel_config.pipeline_parallel_size > 1
             ):
                 unsupported.append("EAGLE3 with pipeline parallelism")
-
         if self.parallel_config.enable_dbo:
             unsupported.append("dual batch overlap")
 
@@ -2629,22 +2653,14 @@ class VllmConfig:
 
         # Mamba cache align-mode constraints
         if self.cache_config.mamba_cache_mode == "align":
-            assert block_size <= self.scheduler_config.max_num_batched_tokens, (
-                "In Mamba cache align mode, block_size "
-                f"({block_size}) must be <= "
-                "max_num_batched_tokens "
-                f"({self.scheduler_config.max_num_batched_tokens})."
-            )
-            if self.scheduler_config.long_prefill_token_threshold > 0:
-                assert self.scheduler_config.long_prefill_token_threshold >= block_size
+            # A chunk may be shorter than a cache block. The running state is
+            # updated in place, and the scheduler stops at retained boundaries
+            # before moving it to the next block. Only completed boundary states
+            # are eligible for prefix-cache reuse.
             assert not self.scheduler_config.disable_chunked_mm_input, (
                 "Chunked MM input is required because we need the flexibility "
                 "to schedule a multiple of block_size tokens even if they are "
                 "in the middle of a mm input"
-            )
-            # TODO: support align mamba cache mode for model runner v2
-            assert not envs.VLLM_USE_V2_MODEL_RUNNER, (
-                "Model Runner V2 has not yet supported mamba_cache_mode='align'. "
             )
 
     @model_validator(mode="after")
@@ -2783,6 +2799,32 @@ def get_layers_from_vllm_config(
         if isinstance(layer := forward_context.get(layer_name), layer_type)
     }
 
-def _is_sm70_qwen38_decode_compile_contract(model_config, speculative_config, parallel_config) -> bool:
-    """Qwen4Exp port: SM70 decode-graph compile contract. Disabled on Pascal."""
-    return False
+
+def _is_sm70_qwen38_decode_compile_contract(
+    model_config, speculative_config, parallel_config
+):
+    from vllm.model_executor.models.runtime_defaults import (
+        _is_sm70_qwen38_decode_compile_contract as qualified,
+    )
+
+    return qualified(model_config, speculative_config, parallel_config)
+
+
+_MODEL_DEFAULT_COMPAT_EXPORTS = (
+    "_SM70_DFLASH2_VERIFIER_DEFAULTS",
+    "_SM70_GLM5_DFLASH_TP8_PP1_DEFAULTS",
+    "_apply_sm70_qwen38_decode_defaults",
+    "_configure_sm70_dflash2_graph_cache",
+    "_configure_sm70_glm5_dflash_tp4_pp2_acceptance_path",
+    "_configure_sm70_glm5_dflash_tp4_push_allreduce",
+    "_configure_sm70_glm5_dflash_tp8_pp1_verifier_path",
+    "_is_sm70_dflash2_verifier_contract",
+)
+
+
+def __getattr__(name):
+    if name in _MODEL_DEFAULT_COMPAT_EXPORTS:
+        from vllm.model_executor.models import runtime_defaults
+
+        return getattr(runtime_defaults, name)
+    raise AttributeError(name)

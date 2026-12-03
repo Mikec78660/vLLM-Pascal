@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import weakref
 from collections.abc import (
     AsyncGenerator,
     Callable,
@@ -32,11 +33,15 @@ from typing_extensions import Self, TypeIs
 from vllm.config import ModelConfig, SpeechToTextConfig, SpeechToTextParams
 from vllm.inputs import PromptType, TokensPrompt
 from vllm.logger import init_logger
-from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFunc
+from vllm.model_executor.layers.mamba.mamba_utils import (
+    MambaStateCopyFunc,
+    MambaStateCopyFuncsByType,
+)
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.tasks import ScoreType
 from vllm.utils.collection_utils import common_prefix
 from vllm.utils.func_utils import supports_kw
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
 from .interfaces_base import VllmModel
 
@@ -70,6 +75,19 @@ The output embeddings must be one of the following formats:
 - A single 3D tensor, with the batch dimension grouping the 2D tensors.
 """
 
+MambaStateShapes: TypeAlias = (
+    tuple[tuple[int, int]]
+    | tuple[tuple[int, int, int]]
+    | tuple[tuple[int, int], tuple[int, int]]
+    | tuple[tuple[int, int], tuple[int, int, int]]
+    | tuple[
+        tuple[int, int],
+        tuple[int, int, int],
+        tuple[int, int, int],
+        tuple[int, int, int],
+    ]
+)
+
 
 def _require_is_multimodal(is_multimodal: Tensor | None) -> Tensor:
     """
@@ -87,8 +105,11 @@ def _require_is_multimodal(is_multimodal: Tensor | None) -> Tensor:
     return is_multimodal
 
 
-# Cache results of `SupportsMultiModal.get_language_model`
-_language_model_by_module = dict[nn.Module, VllmModel]()
+# Cache results of `SupportsMultiModal.get_language_model` without pinning the
+# outer model (and therefore its weights/KV cache) for the interpreter lifetime.
+_language_model_by_module: weakref.WeakKeyDictionary[nn.Module, VllmModel] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 @runtime_checkable
@@ -260,11 +281,15 @@ class SupportsMultiModal(Protocol):
         as a tower model component.
 
         Tower model components are automatically skipped when `--limit-mm-per-prompt`
-        is set to zero for all of their modalities.
+        is set to zero for all of their modalities, and on pipeline stages after the
+        first under Model Runner V2, which runs encoders on the first stage only.
 
         If `targets` is set, instead include descendants that are an instance
         of `targets`, even if they aren't direct children.
         """
+        from vllm.distributed import get_pp_group
+        from vllm.model_executor.offloader import get_offloader
+
         from .utils import StageMissingLayer, collect_children, no_init_weights
 
         if isinstance(modalities, str):
@@ -285,11 +310,22 @@ class SupportsMultiModal(Protocol):
                     targets=targets,
                 )
                 if all(mm_config.get_limit_per_prompt(m) == 0 for m in modalities)
+                or (
+                    vllm_config.use_v2_model_runner and not get_pp_group().is_first_rank
+                )
                 else nullcontext()
             ):
                 yield
 
         self._tower_model_names = children_names
+        offloader = get_offloader()
+        for name in children_names:
+            if not name:
+                continue
+            tower = self.get_submodule(name)
+            wrapped = offloader.wrap_module(tower, parameter_prefix=name)
+            if wrapped is not tower:
+                self.set_submodule(name, wrapped)
 
     @contextmanager
     def _mark_composite_model(
@@ -801,7 +837,7 @@ class IsHybrid(Protocol):
     def get_mamba_state_shape_from_config(
         cls,
         vllm_config: VllmConfig,
-    ) -> tuple[tuple[int, int], tuple[int, int, int]]:
+    ) -> MambaStateShapes:
         """Calculate shapes for Mamba's convolutional and state caches.
 
         Args:
@@ -826,6 +862,14 @@ class IsHybrid(Protocol):
             caching in align mode.
         """
         ...
+
+    @classmethod
+    def get_mamba_state_copy_funcs(
+        cls,
+        mamba_types: set[MambaAttentionBackendEnum],
+    ) -> MambaStateCopyFuncsByType:
+        copy_funcs = cls.get_mamba_state_copy_func()
+        return {mamba_type: copy_funcs for mamba_type in mamba_types}
 
 
 @overload
@@ -1284,6 +1328,7 @@ def supports_any_eagle(
 
 class EagleModelMixin:
     aux_hidden_state_layers: tuple[int, ...] = ()
+    aux_hidden_state_dtype: torch.dtype | None = None
 
     def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.aux_hidden_state_layers = layers
@@ -1300,7 +1345,17 @@ class EagleModelMixin:
             # Keep a stable snapshot for Eagle3/DFlash. Some optimized model
             # paths reuse or mutate hidden-state storage across layers, which
             # can otherwise make every collected aux tensor alias the final one.
-            aux_hidden_states.append(value.clone())
+            # A drafter may request the dtype it already uses at its projection
+            # boundary. Only convert when storage shrinks; widening a copy can
+            # also change a compiler's intermediate rounding. Never cast the
+            # target's hidden states or residuals.
+            aux_hidden_states.append(
+                value.to(dtype=self.aux_hidden_state_dtype, copy=True)
+                if self.aux_hidden_state_dtype is not None
+                and torch.finfo(self.aux_hidden_state_dtype).bits
+                < 8 * value.element_size()
+                else value.clone()
+            )
         return aux_hidden_states
 
 

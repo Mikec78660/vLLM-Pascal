@@ -11,7 +11,7 @@ import os
 from collections.abc import Callable
 from datetime import timedelta
 from functools import cache, lru_cache, wraps
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import torch
 from torch.distributed import PrefixStore, ProcessGroup
@@ -80,13 +80,32 @@ def _cuda_device_count_stateless(cuda_visible_devices: str | None = None) -> int
     return r
 
 
-@cache
 def _get_backend_priorities(
     use_mla: bool,
     device_capability: DeviceCapability,
     num_heads: int | None = None,
     kv_cache_dtype: CacheDType | None = None,
 ) -> list[AttentionBackendEnum]:
+    # Platform discovery precedes config import in a fresh distributed worker.
+    from vllm.config.execution_policy import flash_v100_policy
+
+    return _get_backend_priorities_cached(
+        use_mla,
+        device_capability,
+        num_heads,
+        kv_cache_dtype,
+        bool(flash_v100_policy().enabled),
+    )
+
+
+@cache
+def _get_backend_priorities_cached(
+    use_mla,
+    device_capability,
+    num_heads,
+    kv_cache_dtype,
+    flash_enabled,
+):
     """Get backend priorities with lazy import to avoid circular dependency."""
     if use_mla:
         if device_capability.major == 10:
@@ -126,13 +145,16 @@ def _get_backend_priorities(
                 *sparse_backends,
             ]
         else:
-            return [
+            backends = [
                 AttentionBackendEnum.FLASH_ATTN_MLA,
                 AttentionBackendEnum.FLASHMLA,
                 AttentionBackendEnum.FLASHINFER_MLA,
                 AttentionBackendEnum.TRITON_MLA,
                 AttentionBackendEnum.FLASHMLA_SPARSE,
             ]
+            if device_capability.major == 7 and device_capability.minor in (0, 2):
+                backends.insert(0, AttentionBackendEnum.GLM5_SM70_SPARSE)
+            return backends
     else:
         if device_capability.major == 10:
             return [
@@ -144,15 +166,25 @@ def _get_backend_priorities(
             ]
         else:
             if (
-                envs.VLLM_SM70_FLASH_ATTN_V100
+                flash_enabled
                 and device_capability.major == 7
-                and device_capability.minor == 0
+                and device_capability.minor in (0, 2)
             ):
                 return [
                     AttentionBackendEnum.FLASH_ATTN_V100,
                     AttentionBackendEnum.TRITON_ATTN,
                     AttentionBackendEnum.FLEX_ATTENTION,
                     AttentionBackendEnum.TURBOQUANT,
+                ]
+            if device_capability.major == 7 and device_capability.minor == 5:
+                # Turing: FLASH_ATTN runs via the sm75 FA2 build (fp16-only,
+                # cmake/external_projects/vllm_flash_attn_sm75.cmake).
+                # FlashInfer's paged prefill fails with "invalid argument" on
+                # SM75; TRITON_ATTN stays as the fallback for non-fp16 models.
+                return [
+                    AttentionBackendEnum.FLASH_ATTN,
+                    AttentionBackendEnum.TRITON_ATTN,
+                    AttentionBackendEnum.FLEX_ATTENTION,
                 ]
             return [
                 AttentionBackendEnum.FLASH_ATTN,
@@ -173,6 +205,11 @@ def with_nvml_context(fn: Callable[_P, _R]) -> Callable[_P, _R]:
             pynvml.nvmlShutdown()
 
     return wrapper
+
+
+cast(
+    Any, _get_backend_priorities
+).cache_clear = _get_backend_priorities_cached.cache_clear
 
 
 class CudaPlatformBase(Platform):
@@ -215,7 +252,22 @@ class CudaPlatformBase(Platform):
         torch.cuda.manual_seed_all(seed)
 
     @classmethod
-    def get_device_capability(cls, device_id: int = 0) -> DeviceCapability | None:
+    def resolve_device_id(cls, device_id: int | None) -> int:
+        if device_id is not None:
+            return device_id
+        # A worker that has already selected its device (torch.cuda.set_device
+        # in init_device) answers for that device. A process without a CUDA
+        # context -- the engine core, the API server, a worker before device
+        # selection -- keeps index 0 of the visibility list, as before.
+        # is_initialized() only reports; it never creates a context.
+        if torch.cuda.is_initialized():
+            return torch.cuda.current_device()
+        return 0
+
+    @classmethod
+    def get_device_capability(
+        cls, device_id: int | None = None
+    ) -> DeviceCapability | None:
         raise NotImplementedError
 
     @classmethod
@@ -271,6 +323,30 @@ class CudaPlatformBase(Platform):
         return torch.cuda.max_memory_allocated(device)
 
     @classmethod
+    def limit_allocator_headroom(
+        cls, headroom_bytes: int, device: torch.types.Device | None = None
+    ) -> int:
+        """Leave bytes beyond current non-Torch use outside the CUDA allocator."""
+        if headroom_bytes <= 0:
+            raise ValueError("Allocator headroom must be positive")
+        torch.cuda.empty_cache()
+        free, total = torch.cuda.mem_get_info(device)
+        retained = torch.cuda.memory_reserved(device)
+        non_torch = total - free - retained
+        fraction = min(
+            torch.cuda.get_per_process_memory_fraction(device),
+            (total - non_torch - headroom_bytes) / total,
+        )
+        limit = int(fraction * total)
+        if fraction <= 0 or limit < retained:
+            raise ValueError(
+                f"Allocator limit {limit} bytes cannot retain {retained} bytes "
+                "of active allocations and captured pools"
+            )
+        torch.cuda.set_per_process_memory_fraction(fraction, device)
+        return limit
+
+    @classmethod
     def get_valid_backends(
         cls,
         device_capability: DeviceCapability,
@@ -306,13 +382,30 @@ class CudaPlatformBase(Platform):
         return valid_backends_priorities, invalid_reasons
 
     @classmethod
+    def _get_indexer_block_alignment(cls, vllm_config: VllmConfig) -> int | None:
+        index_kpool = getattr(
+            vllm_config.model_config.hf_text_config, "index_kpool", None
+        )
+        if not index_kpool or index_kpool <= 1:
+            return None
+
+        from vllm.utils.deep_gemm import PAGED_MQA_PAGE_SIZES
+
+        return index_kpool * min(PAGED_MQA_PAGE_SIZES)
+
+    @classmethod
     def get_attn_backend_cls(
         cls,
         selected_backend: AttentionBackendEnum | None,
         attn_selector_config: AttentionSelectorConfig,
         num_heads: int | None = None,
     ) -> str:
-        device_capability = cls.get_device_capability()
+        # Heterogeneous PP: the backend must match THIS worker's GPU, not
+        # device 0 of the visibility list (an RTX stage and a V100 stage
+        # need different backends). Workers have set their device before
+        # any attention layer is built.
+        device_id = torch.cuda.current_device() if torch.cuda.is_initialized() else 0
+        device_capability = cls.get_device_capability(device_id)
         assert device_capability is not None
 
         # First try checking just the selected backend, if there is one.
@@ -409,6 +502,10 @@ class CudaPlatformBase(Platform):
                 AttentionBackendEnum.FLASHINFER,
             ]
         else:
+            # Keep TORCH_SDPA ahead of TRITON_ATTN on < SM80 (Volta):
+            # TRITON_ATTN ViT kernels can hang on SM70 non-power-of-2 head dims;
+            # O(S^2) SDPA memory spikes are bounded in vit_attn_wrappers.apply_sdpa
+            # via contiguous Q/K/V (enabling mem_efficient_sdp) and Q-chunking.
             return [
                 AttentionBackendEnum.FLASH_ATTN,
                 AttentionBackendEnum.TORCH_SDPA,
@@ -624,23 +721,71 @@ class CudaPlatformBase(Platform):
 # the major benefit of using NVML is that it will not initialize CUDA
 class NvmlCudaPlatform(CudaPlatformBase):
     @classmethod
-    @cache
     @with_nvml_context
-    def get_device_capability(cls, device_id: int = 0) -> DeviceCapability | None:
+    def device_id_to_physical_device_id(cls, device_id: int):
+        visible = os.environ.get(cls.device_control_env_var, "")
+        if visible:
+            selected = visible.split(",")[device_id].strip()
+            if selected.startswith("GPU-"):
+                handle = pynvml.nvmlDeviceGetHandleByUUID(selected)
+                return pynvml.nvmlDeviceGetIndex(handle)
+        return super().device_id_to_physical_device_id(device_id)
+
+    @classmethod
+    def get_device_capability(
+        cls, device_id: int | None = None
+    ) -> DeviceCapability | None:
+        # Resolve before the caches: they are keyed by the concrete index, so
+        # an unspecified device never freezes one process-wide answer.
+        device_id = cls.resolve_device_id(device_id)
+        # Once this process holds a CUDA context, torch is authoritative for
+        # the ordinal. NVML enumerates in PCI bus order while the CUDA runtime
+        # defaults to FASTEST_FIRST; on a node that mixes card generations the
+        # two orders differ unless CUDA_DEVICE_ORDER=PCI_BUS_ID is set. Reading
+        # torch after initialization cannot trigger the initialization that
+        # NvmlCudaPlatform exists to avoid, so NVML stays the pre-init path.
+        if torch.cuda.is_initialized():
+            return cls._torch_device_capability(device_id)
+        return cls._nvml_device_capability(device_id)
+
+    _torch_cap_cache: dict = {}
+    _nvml_cap_cache: dict = {}
+
+    @classmethod
+    def _torch_device_capability(cls, device_id: int) -> DeviceCapability | None:
+        if device_id in cls._torch_cap_cache:
+            return cls._torch_cap_cache[device_id]
+        try:
+            major, minor = torch.cuda.get_device_capability(device_id)
+        except (RuntimeError, AssertionError):
+            cls._torch_cap_cache[device_id] = None
+            return None
+        cap = DeviceCapability(major=major, minor=minor)
+        cls._torch_cap_cache[device_id] = cap
+        return cap
+
+    @classmethod
+    @with_nvml_context
+    def _nvml_device_capability(cls, device_id: int) -> DeviceCapability | None:
+        if device_id in cls._nvml_cap_cache:
+            return cls._nvml_cap_cache[device_id]
         try:
             physical_device_id = cls.device_id_to_physical_device_id(device_id)
             handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
             major, minor = pynvml.nvmlDeviceGetCudaComputeCapability(handle)
-            return DeviceCapability(major=major, minor=minor)
+            cap = DeviceCapability(major=major, minor=minor)
         except RuntimeError:
+            cls._nvml_cap_cache[device_id] = None
             return None
+        cls._nvml_cap_cache[device_id] = cap
+        return cap
 
     @classmethod
     @with_nvml_context
     def has_device_capability(
         cls,
         capability: tuple[int, int] | int,
-        device_id: int = 0,
+        device_id: int | None = None,
     ) -> bool:
         try:
             return super().has_device_capability(capability, device_id)
@@ -695,8 +840,12 @@ class NvmlCudaPlatform(CudaPlatformBase):
 
     @classmethod
     def _get_physical_device_name(cls, device_id: int = 0) -> str:
-        handle = pynvml.nvmlDeviceGetHandleByIndex(device_id)
-        return pynvml.nvmlDeviceGetName(handle)
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByIndex(device_id)
+            return pynvml.nvmlDeviceGetName(handle)
+        except pynvml.NVMLError:
+            # A failed diagnostic query must not abort platform initialization.
+            return f"<unavailable:{device_id}>"
 
     @classmethod
     @with_nvml_context
@@ -861,8 +1010,12 @@ class NvmlCudaPlatform(CudaPlatformBase):
 
 class NonNvmlCudaPlatform(CudaPlatformBase):
     @classmethod
+    def get_device_capability(cls, device_id: int | None = None) -> DeviceCapability:
+        return cls._device_capability(cls.resolve_device_id(device_id))
+
+    @classmethod
     @cache
-    def get_device_capability(cls, device_id: int = 0) -> DeviceCapability:
+    def _device_capability(cls, device_id: int) -> DeviceCapability:
         major, minor = torch.cuda.get_device_capability(device_id)
         return DeviceCapability(major=major, minor=minor)
 

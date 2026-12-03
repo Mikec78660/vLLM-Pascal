@@ -3,13 +3,14 @@
 import numpy as np
 import torch
 
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import (
+    MAX_BAD_WORDS_TOTAL_TOKENS,
+    MAX_NUM_BAD_WORDS,
+    SamplingParams,
+)
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBackedTensor
 from vllm.v1.worker.gpu.states import RequestState
-
-MAX_BAD_WORDS_TOTAL_TOKENS = 1024  # Max total tokens for all bad words per request
-MAX_NUM_BAD_WORDS = 128  # Max number of bad words per request
 
 
 class BadWordsState:
@@ -152,7 +153,8 @@ def _bad_words_kernel(
         from_spec_input = actual_pos >= output_len
         if from_spec_input:
             spec_offset = actual_pos - output_len
-            actual = tl.load(input_ids_ptr + cur_req_first_pos + spec_offset)
+            # Row zero is the last committed token; drafts start at row one.
+            actual = tl.load(input_ids_ptr + cur_req_first_pos + spec_offset + 1)
         else:
             actual = tl.load(output_base + actual_pos)
 

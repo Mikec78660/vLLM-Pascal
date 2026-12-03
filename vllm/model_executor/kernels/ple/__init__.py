@@ -1,2 +1,2 @@
-# Pascal port: SM70 PLE kernel package (stubs).
-__all__ = ["disk_rows", "gguf_packed_result", "gguf_pinned", "ngram"]
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project

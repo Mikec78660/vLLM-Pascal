@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import pytest
 import torch
 
 from tests.v1.kv_connector.unit.utils import MockKVConfig
 from vllm.config import (
     CacheConfig,
+    DeviceConfig,
     ECTransferConfig,
     KVTransferConfig,
     ModelConfig,
@@ -28,6 +30,7 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
+    KVCacheSpec,
 )
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
@@ -39,6 +42,45 @@ def mock_kv(matched_tokens: int, is_async: bool):
     return MockKVConfig(matched_tokens=matched_tokens, is_async=is_async)
 
 
+def pretend_gpu_count(monkeypatch: pytest.MonkeyPatch, count: int) -> None:
+    """Let a scheduler test build a config for more GPUs than are visible.
+
+    Every pretended GPU answers capability probes like the first one, so the
+    runtime policy defaults never ask the platform about a GPU that is not there.
+    """
+    from vllm.platforms import current_platform
+
+    first_gpu_is = current_platform.is_device_capability
+    monkeypatch.setattr(current_platform, "device_count", lambda: count)
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda capability, device_id=None: first_gpu_is(capability, device_id=0),
+    )
+
+
+def pretend_gpus_without_capability(
+    monkeypatch: pytest.MonkeyPatch, count: int
+) -> None:
+    """Let a CPU scheduler test build a config for GPUs that report no capability.
+
+    No runtime default then takes a device-specific route. The defaults probe
+    every participating GPU through is_device_capability, which the platform
+    answers from its own class, so that probe is replaced as well.
+    """
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "device_count", lambda: count)
+    monkeypatch.setattr(
+        current_platform, "get_device_capability", lambda device_id=None: None
+    )
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda capability, device_id=None: False,
+    )
+
+
 def create_scheduler(
     model: str = "facebook/opt-125m",
     max_num_seqs: int = 16,
@@ -46,6 +88,9 @@ def create_scheduler(
     enable_chunked_prefill: bool = True,
     enable_prefix_caching: bool = False,
     long_prefill_token_threshold: int = 0,
+    long_prefill_token_threshold_adaptive: bool = False,
+    short_prompt_chunk_tokens: int = 0,
+    short_prompt_threshold: int = 0,
     disable_chunked_mm_input: bool = False,
     use_kv_connector: None | bool | str | MockKVConfig = None,
     num_blocks: int = 10000,
@@ -57,6 +102,10 @@ def create_scheduler(
     pipeline_parallel_size: int = 1,
     use_ec_connector: bool = False,
     ec_role: str | None = None,
+    kv_cache_spec: KVCacheSpec | None = None,
+    device_config: DeviceConfig | None = None,
+    split_mtp_phase_pure: bool | None = None,
+    split_mtp_prefill_cap: int = 2048,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -67,6 +116,11 @@ def create_scheduler(
       enable_prefix_caching: optionally force APC config
                              (True/False) or use default
                              (False)
+      long_prefill_token_threshold: cap on prefill chunk size
+      long_prefill_token_threshold_adaptive: floor the cap at a
+                             fair share of the token budget
+      short_prompt_chunk_tokens / short_prompt_threshold: chunk size of
+                             prompts whose uncached part is shorter
 
     Returns:
       {class}`Scheduler` instance
@@ -85,10 +139,15 @@ def create_scheduler(
         max_num_batched_tokens=max_num_batched_tokens,
         max_model_len=max_model_len,
         long_prefill_token_threshold=long_prefill_token_threshold,
+        long_prefill_token_threshold_adaptive=long_prefill_token_threshold_adaptive,
+        short_prompt_chunk_tokens=short_prompt_chunk_tokens,
+        short_prompt_threshold=short_prompt_threshold,
         disable_chunked_mm_input=disable_chunked_mm_input,
         enable_chunked_prefill=enable_chunked_prefill,
         async_scheduling=async_scheduling,
         is_encoder_decoder=model_config.is_encoder_decoder,
+        split_mtp_phase_pure=split_mtp_phase_pure,
+        split_mtp_prefill_cap=split_mtp_prefill_cap,
     )
     # Cache config, optionally force APC
     cache_config = CacheConfig(
@@ -136,6 +195,7 @@ def create_scheduler(
     )
 
     vllm_config = VllmConfig(
+        device_config=device_config or DeviceConfig(),
         scheduler_config=scheduler_config,
         model_config=model_config,
         cache_config=cache_config,
@@ -144,20 +204,17 @@ def create_scheduler(
         speculative_config=speculative_config,
         ec_transfer_config=ec_transfer_config,
     )
+    if kv_cache_spec is None:
+        kv_cache_spec = FullAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+        )
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,  # A large number of blocks to hold all requests
         kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["layer"],
-                FullAttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            )
-        ],
+        kv_cache_groups=[KVCacheGroupSpec(["layer"], kv_cache_spec)],
     )
     cache_config.num_gpu_blocks = num_blocks
     scheduler_cls = AsyncScheduler if async_scheduling else Scheduler

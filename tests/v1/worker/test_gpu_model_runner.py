@@ -15,9 +15,11 @@ from vllm.config import (
     ModelConfig,
     ParallelConfig,
     SchedulerConfig,
+    SpeculativeConfig,
     VllmConfig,
     set_current_vllm_config,
 )
+from vllm.diagnostics import bind_diagnostics
 from vllm.distributed.parallel_state import (
     init_distributed_environment,
     initialize_model_parallel,
@@ -26,6 +28,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
+from vllm.sequence import IntermediateTensors
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.system_utils import update_environment_variables
 from vllm.utils.torch_utils import set_random_seed
@@ -49,6 +52,38 @@ from vllm.v1.worker.utils import select_common_block_size
 BLOCK_SIZE = 16
 NUM_BLOCKS = 10
 DEVICE_TYPE = current_platform.device_type
+
+
+def test_unwrap_pipeline_intermediate_hidden_states_uses_semantic_key():
+    hidden_states = torch.zeros((2, 3))
+    residual = torch.ones_like(hidden_states)
+    output = IntermediateTensors({"residual": residual, "hidden_states": hidden_states})
+
+    assert (
+        gpu_model_runner_module._unwrap_pipeline_intermediate_hidden_states(output)
+        is hidden_states
+    )
+    assert (
+        gpu_model_runner_module._unwrap_pipeline_intermediate_hidden_states(
+            hidden_states
+        )
+        is hidden_states
+    )
+    # DeepSeek-V4.1 PP2 hand-off schema.
+    hidden = torch.zeros((2, 4, 3))
+    pre = torch.ones((2, 4))
+    assert (
+        gpu_model_runner_module._unwrap_pipeline_intermediate_hidden_states(
+            IntermediateTensors({"hidden": hidden, "pre": pre})
+        )
+        is hidden
+    )
+    with pytest.raises(
+        RuntimeError, match="must contain a 'hidden_states' or 'hidden' tensor"
+    ):
+        gpu_model_runner_module._unwrap_pipeline_intermediate_hidden_states(
+            IntermediateTensors({"residual": residual})
+        )
 
 
 def initialize_kv_cache(runner: GPUModelRunner):
@@ -265,6 +300,7 @@ def test_sample_tokens_receives_pp_sampled_ids_only_on_non_last_rank(
     runner.execute_model_state = None
     runner.kv_connector_output = None
     runner.use_async_scheduling = True
+    runner._runtime_trace = SimpleNamespace(async_cpu=False)
     receive_calls = 0
 
     def receive_prev_sampled_token_ids():
@@ -293,6 +329,7 @@ def test_sample_tokens_skips_pp_group_lookup_without_async_scheduling(
     runner.execute_model_state = None
     runner.kv_connector_output = None
     runner.use_async_scheduling = False
+    runner._runtime_trace = SimpleNamespace(async_cpu=False)
 
     monkeypatch.setattr(
         gpu_model_runner_module,
@@ -671,6 +708,67 @@ def test_update_states_pp_async_multi_request_keeps_rank_state_consistent(
         )
 
 
+def test_update_states_pp_async_spec_trims_optimistic_tokens_on_every_rank(
+    model_runner, model_runner_2, dist_init, monkeypatch
+):
+    """The optimistic spec-decode extend is not gated on the pipeline rank,
+    so the trim that undoes it must not be either.
+
+    With async scheduling every rank appends ``prev_num_draft_len``
+    placeholders to ``output_token_ids`` before the model runs, and the
+    deferred correction only fixes the token *counts* -- it never removes the
+    placeholders. Only the trim does, and on a non-final pipeline rank it has
+    to run for the cached state to stay aligned with the scheduler's view.
+    """
+    req_ids = ["req_0"]
+    non_last_runner = model_runner
+    last_runner = model_runner_2
+    for runner in (non_last_runner, last_runner):
+        runner.use_async_scheduling = True
+        runner.sync_spec_decode_accept_counts = False
+
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu_model_runner.get_pp_group",
+        lambda: SimpleNamespace(is_last_rank=False, world_size=2),
+    )
+    non_last_runner._update_states(_schedule_new_request(*req_ids))
+    last_runner._update_states(_schedule_new_request(*req_ids))
+
+    # One token was really sampled last step; three drafts were scheduled on
+    # top of it and are optimistically assumed accepted.
+    num_draft_tokens = 3
+    for runner in (non_last_runner, last_runner):
+        req_state = runner.requests[req_ids[0]]
+        req_state.output_token_ids.append(111)
+        req_state.prev_num_draft_len = num_draft_tokens
+
+    # The scheduler saw a single output token: all three drafts were rejected.
+    scheduler_output = _schedule_cached_requests(
+        req_ids=req_ids,
+        num_scheduled_tokens={req_ids[0]: 1},
+        new_token_ids=[],
+        num_computed_tokens=[4],
+        num_output_tokens=[1],
+    )
+
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu_model_runner.get_pp_group",
+        lambda: SimpleNamespace(is_last_rank=False, world_size=2),
+    )
+    non_last_runner._update_states(scheduler_output)
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu_model_runner.get_pp_group",
+        lambda: SimpleNamespace(is_last_rank=True, world_size=2),
+    )
+    last_runner._update_states(scheduler_output)
+
+    non_last_state = non_last_runner.requests[req_ids[0]]
+    last_state = last_runner.requests[req_ids[0]]
+    assert len(last_state.output_token_ids) == 1
+    assert len(non_last_state.output_token_ids) == len(last_state.output_token_ids)
+    assert -1 not in non_last_state.output_token_ids
+
+
 def test_kv_cache_stride_order(monkeypatch, model_runner):
     # This test checks if GPUModelRunner initializes correctly when an attention
     # backend enforces a non-default KV cache stride order.
@@ -762,6 +860,7 @@ def test_sample_passes_reordered_draft_probs_to_rejection_sampler():
     runner.rejection_sampler = Mock(return_value="sampler_output")
     runner.sampler = Mock()
     runner.speculative_config = None
+    runner._diagnostics = bind_diagnostics()
     runner._draft_prob_req_ids = ["req_c", "req_a", "req_b"]
     runner._draft_prob_token_ids = [[3], [1, 2], []]
     runner._draft_probs = torch.arange(3 * 3 * 4, dtype=torch.float32).reshape(3, 3, 4)
@@ -793,6 +892,253 @@ def test_sample_passes_reordered_draft_probs_to_rejection_sampler():
         dim=0,
     )
     assert torch.equal(passed_draft_probs, expected_draft_probs)
+
+
+def test_dspark_verification_lengths_trim_scheduler_drafts():
+    runner = object.__new__(GPUModelRunner)
+    runner._draft_token_ids = torch.tensor([[1, 2, 3, 4, 5], [6, 7, 8, 9, 10]])
+    runner._draft_token_req_ids = ["a", "b"]
+    runner.draft_token_ids_event = object()
+    runner.draft_token_ids_cpu = runner._draft_token_ids.clone()
+    runner.dspark_confidence_scheduling = True
+    runner._dspark_verification_lengths_cpu = torch.tensor([2, 0], dtype=torch.int32)
+    runner._event_tracer = SimpleNamespace(synchronize=lambda *_args, **_kwargs: None)
+
+    token_ids, req_ids = runner._get_draft_token_ids_cpu()
+
+    assert req_ids == ["a", "b"]
+    assert token_ids == [[1, 2], []]
+
+
+@pytest.mark.skip_global_cleanup
+def test_sync_mamba_accepted_token_state_tracks_request_ownership():
+    runner = object.__new__(GPUModelRunner)
+    move_state = object()
+    resumed_state = object()
+    replaced_old_state = object()
+    replaced_new_state = object()
+    runner._mamba_accepted_token_state_rows = {
+        "old": (0, object()),
+        "resumed": (1, resumed_state),
+        "move": (2, move_state),
+        "same-id": (3, replaced_old_state),
+    }
+    runner.num_accepted_tokens = SimpleNamespace(
+        np=np.array([5, 3, 4, 5, 0], dtype=np.int32)
+    )
+    runner.spec_state_slot_selectors = SimpleNamespace(
+        np=np.array([5, 4, 2, 5, 0], dtype=np.int32)
+    )
+    runner.input_batch = SimpleNamespace(
+        req_ids=["new", "move", "resumed", "same-id"],
+        num_accepted_tokens_cpu=np.full(5, 9, dtype=np.int32),
+        spec_num_accepted_tokens_cpu=np.full(5, 9, dtype=np.int32),
+    )
+    runner.requests = {
+        "new": object(),
+        "move": move_state,
+        "resumed": resumed_state,
+        "same-id": replaced_new_state,
+    }
+    scheduler_output = SimpleNamespace(
+        scheduled_new_reqs=[SimpleNamespace(req_id="new")],
+        scheduled_cached_reqs=SimpleNamespace(resumed_req_ids={"resumed"}),
+    )
+
+    GPUModelRunner._sync_mamba_accepted_token_state(
+        runner, scheduler_output, num_reqs=4
+    )
+
+    # Only the continuing request keeps its prior accepted-token state. A new
+    # request, a resumed request, and a replacement using the same request ID
+    # all start with zero speculative bias (the encoded value 1).
+    expected_counts = np.array([1, 4, 1, 1], dtype=np.int32)
+    expected_selectors = np.array([1, 2, 1, 1], dtype=np.int32)
+    np.testing.assert_array_equal(runner.num_accepted_tokens.np[:4], expected_counts)
+    np.testing.assert_array_equal(
+        runner.spec_state_slot_selectors.np[:4], expected_selectors
+    )
+    np.testing.assert_array_equal(
+        runner.input_batch.num_accepted_tokens_cpu[:4], expected_counts
+    )
+    np.testing.assert_array_equal(
+        runner.input_batch.spec_num_accepted_tokens_cpu[:4], expected_selectors
+    )
+
+
+@pytest.mark.skip_global_cleanup
+def test_mamba_align_postprocess_uses_runner_owned_d2h_buffers(monkeypatch):
+    runner = object.__new__(GPUModelRunner)
+    req_state = object()
+    runner.speculative_config = object()
+    runner.model_config = SimpleNamespace(is_hybrid=True)
+    runner.cache_config = SimpleNamespace(mamba_cache_mode="align")
+    runner.num_accepted_tokens = SimpleNamespace(
+        cpu=torch.zeros(1, dtype=torch.int32),
+        gpu=torch.zeros(1, dtype=torch.int32),
+    )
+    runner.spec_state_slot_selectors = SimpleNamespace(
+        cpu=torch.zeros(1, dtype=torch.int32),
+        gpu=torch.zeros(1, dtype=torch.int32),
+    )
+    runner.input_batch = SimpleNamespace(
+        req_ids=["req"],
+        num_accepted_tokens_cpu_tensor=torch.full((1,), 9, dtype=torch.int32),
+        spec_num_accepted_tokens_cpu_tensor=torch.full((1,), 9, dtype=torch.int32),
+    )
+    runner.requests = {"req": req_state}
+    runner._get_mamba_bufs = Mock(
+        return_value=SimpleNamespace(postprocess_align=object())
+    )
+    runner.kv_cache_config = object()
+    runner.compilation_config = SimpleNamespace(static_forward_context=object())
+    runner.model = SimpleNamespace(get_mamba_state_copy_func=Mock(return_value=()))
+    runner.mamba_state_idx = {}
+    runner.num_accepted_tokens_event = Mock()
+    postprocess = Mock()
+    monkeypatch.setattr(
+        gpu_model_runner_module.envs,
+        "VLLM_MAMBA_ALIGN_CPU_POSTPROCESS",
+        False,
+    )
+    monkeypatch.setattr(
+        gpu_model_runner_module.mamba_utils,
+        "stage_postprocess_inputs_to_gpu",
+        Mock(),
+    )
+    monkeypatch.setattr(
+        gpu_model_runner_module.mamba_utils,
+        "postprocess_mamba_align_gpu",
+        postprocess,
+    )
+
+    GPUModelRunner._update_states_after_model_execute(
+        runner,
+        output_token_ids=torch.tensor([[10, 11, -1]], dtype=torch.int32),
+        scheduler_output=SimpleNamespace(scheduled_ddtree_payloads={}),
+    )
+
+    kwargs = postprocess.call_args.kwargs
+    assert kwargs["num_accepted_tokens_cpu_tensor"] is runner.num_accepted_tokens.cpu
+    assert (
+        kwargs["spec_num_accepted_tokens_cpu_tensor"]
+        is runner.spec_state_slot_selectors.cpu
+    )
+    assert (
+        kwargs["num_accepted_tokens_cpu_tensor"]
+        is not runner.input_batch.num_accepted_tokens_cpu_tensor
+    )
+    assert (
+        kwargs["spec_num_accepted_tokens_cpu_tensor"]
+        is not runner.input_batch.spec_num_accepted_tokens_cpu_tensor
+    )
+    # The GPU path must not leave any asynchronous DMA targeting mutable
+    # InputBatch rows; both accepted-state arrays are remapped only after the
+    # event is synchronized in _prepare_inputs().
+    assert torch.equal(
+        runner.input_batch.num_accepted_tokens_cpu_tensor,
+        torch.full((1,), 9, dtype=torch.int32),
+    )
+    assert torch.equal(
+        runner.input_batch.spec_num_accepted_tokens_cpu_tensor,
+        torch.full((1,), 9, dtype=torch.int32),
+    )
+
+
+@pytest.mark.skip_global_cleanup
+def test_mamba_align_cpu_postprocess_mirrors_runner_owned_snapshot(monkeypatch):
+    runner = object.__new__(GPUModelRunner)
+    req_state = object()
+    runner.speculative_config = object()
+    runner.model_config = SimpleNamespace(is_hybrid=True)
+    runner.cache_config = SimpleNamespace(mamba_cache_mode="align")
+    runner.num_accepted_tokens = SimpleNamespace(
+        cpu=torch.zeros(1, dtype=torch.int32),
+        gpu=torch.zeros(1, dtype=torch.int32),
+    )
+    runner.spec_state_slot_selectors = SimpleNamespace(
+        cpu=torch.zeros(1, dtype=torch.int32),
+        gpu=torch.zeros(1, dtype=torch.int32),
+    )
+    runner.input_batch = SimpleNamespace(
+        req_ids=["req"],
+        num_accepted_tokens_cpu_tensor=torch.zeros(1, dtype=torch.int32),
+        spec_num_accepted_tokens_cpu_tensor=torch.zeros(1, dtype=torch.int32),
+    )
+    runner.requests = {"req": req_state}
+    runner._get_mamba_bufs = Mock(return_value=SimpleNamespace(preprocess=object()))
+    runner.kv_cache_config = object()
+    runner.compilation_config = SimpleNamespace(static_forward_context=object())
+    runner.model = SimpleNamespace(get_mamba_state_copy_func=Mock(return_value=()))
+    runner.mamba_state_idx = {}
+    runner.num_accepted_tokens_event = Mock()
+
+    def cpu_postprocess(*args, **kwargs):
+        runner.input_batch.num_accepted_tokens_cpu_tensor.fill_(3)
+        runner.input_batch.spec_num_accepted_tokens_cpu_tensor.fill_(2)
+
+    monkeypatch.setattr(
+        gpu_model_runner_module.envs,
+        "VLLM_MAMBA_ALIGN_CPU_POSTPROCESS",
+        True,
+    )
+    monkeypatch.setattr(
+        gpu_model_runner_module.mamba_utils,
+        "postprocess_mamba",
+        cpu_postprocess,
+    )
+
+    GPUModelRunner._update_states_after_model_execute(
+        runner,
+        output_token_ids=torch.tensor([[10, 11, -1]], dtype=torch.int32),
+        scheduler_output=SimpleNamespace(scheduled_ddtree_payloads={}),
+    )
+
+    assert runner.num_accepted_tokens.cpu.tolist() == [3]
+    assert runner.spec_state_slot_selectors.cpu.tolist() == [2]
+
+
+@pytest.mark.skip_global_cleanup
+def test_mamba_all_mode_uses_runner_owned_d2h_buffers(monkeypatch):
+    runner = object.__new__(GPUModelRunner)
+    req_state = object()
+    runner.speculative_config = object()
+    runner.model_config = SimpleNamespace(is_hybrid=True)
+    runner.cache_config = SimpleNamespace(mamba_cache_mode="all")
+    runner.num_spec_tokens = 4
+    runner.num_accepted_tokens = SimpleNamespace(
+        cpu=torch.zeros(1, dtype=torch.int32),
+        gpu=torch.zeros(1, dtype=torch.int32),
+    )
+    runner.spec_state_slot_selectors = SimpleNamespace(
+        cpu=torch.zeros(1, dtype=torch.int32),
+        gpu=torch.zeros(1, dtype=torch.int32),
+    )
+    runner.input_batch = SimpleNamespace(
+        req_ids=["req"],
+        num_accepted_tokens_cpu_tensor=torch.full((1,), 9, dtype=torch.int32),
+        spec_num_accepted_tokens_cpu_tensor=torch.full((1,), 9, dtype=torch.int32),
+    )
+    runner.requests = {"req": req_state}
+    runner.kv_cache_config = object()
+    runner.mamba_state_idx = {}
+    runner.num_accepted_tokens_event = Mock()
+    monkeypatch.setattr(
+        gpu_model_runner_module.mamba_utils,
+        "postprocess_mamba_all",
+        Mock(),
+    )
+
+    GPUModelRunner._update_states_after_model_execute(
+        runner,
+        output_token_ids=torch.tensor([[10, 11, -1]], dtype=torch.int32),
+        scheduler_output=SimpleNamespace(scheduled_ddtree_payloads={}),
+    )
+
+    assert runner.num_accepted_tokens.cpu.tolist() == [2]
+    assert runner.spec_state_slot_selectors.cpu.tolist() == [2]
+    assert runner.input_batch.num_accepted_tokens_cpu_tensor.tolist() == [9]
+    assert runner.input_batch.spec_num_accepted_tokens_cpu_tensor.tolist() == [9]
 
 
 def test_init_kv_cache_with_kv_sharing_invalid_target_layer_order(default_vllm_config):
@@ -1449,6 +1795,66 @@ def test_is_uniform_decode() -> None:
     )
 
 
+def test_compute_force_uniform_decode_rejects_hybrid_prefills() -> None:
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(is_hybrid=True),
+        requests={"req_a": SimpleNamespace(num_prompt_tokens=8)},
+    )
+    compute = GPUModelRunner._compute_force_uniform_decode
+
+    # Exact 1+K shape aliases for MTP0, MTP2, and MTP4 are prefills.
+    for prompt_len in (1, 3, 5):
+        scheduled = _schedule_new_request("req_new")
+        new_req = scheduled.scheduled_new_reqs[0]
+        new_req.prompt_token_ids = list(range(prompt_len))
+        scheduled.num_scheduled_tokens["req_new"] = prompt_len
+        scheduled.total_num_scheduled_tokens = prompt_len
+        force_uniform_decode = compute(runner, scheduled)
+        assert force_uniform_decode is False
+        assert not GPUModelRunner._is_uniform_decode(
+            max_num_scheduled_tokens=prompt_len,
+            uniform_decode_query_len=prompt_len,
+            num_tokens=prompt_len,
+            num_reqs=1,
+            force_uniform_decode=force_uniform_decode,
+        )
+
+    # A fully prefix-cached new request has finished its prompt and can defer
+    # to the normal uniform-decode shape heuristic.
+    prefix_hit = _schedule_new_request("req_new")
+    prefix_hit.scheduled_new_reqs[0].num_computed_tokens = 3
+    assert compute(runner, prefix_hit) is None
+
+    # A later chunk is still prefill until all prompt tokens are computed.
+    chunked_prefill = _schedule_cached_requests(
+        req_ids=["req_a"],
+        num_scheduled_tokens={"req_a": 3},
+        new_token_ids=[[]],
+        num_computed_tokens=[5],
+        num_output_tokens=[0],
+    )
+    assert compute(runner, chunked_prefill) is False
+
+    decode = _schedule_cached_requests(
+        req_ids=["req_a"],
+        num_scheduled_tokens={"req_a": 1},
+        new_token_ids=[[7]],
+        num_computed_tokens=[8],
+        num_output_tokens=[1],
+    )
+    assert compute(runner, decode) is None
+
+    mixed = _schedule_new_request("req_new")
+    mixed.scheduled_cached_reqs = decode.scheduled_cached_reqs
+    mixed.num_scheduled_tokens["req_a"] = 1
+    mixed.total_num_scheduled_tokens += 1
+    assert compute(runner, mixed) is False
+
+    # The guard is intentionally limited to stateful hybrid models.
+    runner.model_config.is_hybrid = False
+    assert compute(runner, _schedule_new_request("req_new")) is None
+
+
 @pytest.mark.skipif(
     current_platform.is_rocm() or current_platform.is_device_capability((7, 0)),
     reason="Attention backend FLASHINFER is not supported on ROCm or SM70.",
@@ -1552,3 +1958,79 @@ def test_mamba_cache_raises_when_max_num_seqs_exceeds_blocks():
 
         with pytest.raises(ValueError, match="max_num_seqs"):
             runner.initialize_kv_cache(kv_cache_config)
+
+
+def _spec_config_for(vllm_config, method: str):
+    kwargs = dict(
+        target_model_config=vllm_config.model_config,
+        target_parallel_config=vllm_config.parallel_config,
+        method=method,
+        num_speculative_tokens=2,
+    )
+    if method == "ngram":
+        kwargs.update(prompt_lookup_min=2, prompt_lookup_max=3)
+    elif method == "draft_model":
+        kwargs["model"] = vllm_config.model_config.model
+    return SpeculativeConfig(**kwargs)
+
+
+@pytest.mark.parametrize("method", ["ngram", "draft_model", "extract_hidden_states"])
+def test_non_last_pp_rank_profiles_with_speculative_config(
+    dist_init, monkeypatch: pytest.MonkeyPatch, method: str
+):
+    """Regression for #439.
+
+    The draft model lives on the last PP rank only, so ``self.drafter`` is
+    created there only. Every rank, however, runs memory profiling
+    (``_dummy_run`` -> ``_build_attention_metadata``) and the KV-cache
+    initialisation, and both probe ``self.drafter``. On a non-last rank
+    that used to raise AttributeError before the first request arrived.
+    """
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu_model_runner.get_pp_group",
+        lambda: SimpleNamespace(
+            world_size=2,
+            rank=0,
+            rank_in_group=0,
+            is_first_rank=True,
+            is_last_rank=False,
+        ),
+    )
+    vllm_config = get_vllm_config()
+    vllm_config.speculative_config = _spec_config_for(vllm_config, method)
+    with set_current_vllm_config(vllm_config):
+        runner = GPUModelRunner(vllm_config, DEVICE_TYPE)
+        runner.load_model()
+        current_platform.update_block_size_for_backend(vllm_config)
+        kv_cache_config = get_kv_cache_configs(
+            vllm_config, [runner.get_kv_cache_spec()], [GiB_bytes]
+        )[0]
+        # The real initialize_kv_cache(), not the trimmed test helper: it is
+        # the entry point for three of the drafter-only assertions.
+        runner.initialize_kv_cache(kv_cache_config)
+        # force_attention takes the profiling run through
+        # _build_attention_metadata, the frame in the reported traceback.
+        runner._dummy_run(num_tokens=16, is_profile=True, force_attention=True)
+        # Non-last ranks build no drafter -- but the attribute must exist.
+        assert runner.drafter is None
+
+
+def test_pp_prepend_accepted_drafts():
+    """Non-last PP rank after a spec-decode step: the scheduler sends only the
+    bonus token; the accepted drafts must come from the previous step's drafts
+    (or the scheduler's full history when the request was re-added)."""
+    from types import SimpleNamespace
+
+    fn = GPUModelRunner._pp_prepend_accepted_drafts
+    req_state = SimpleNamespace(num_tokens=11)  # prompt + outputs through pos 10
+    runner = SimpleNamespace(input_batch=SimpleNamespace(spec_token_ids=[[7, 8, 9]]))
+    # 2 of 3 drafts accepted: computed 11 -> 13, bonus at position 13.
+    assert fn(runner, "r", req_state, 0, 13, [42], {}) == [7, 8, 42]
+    # No drafts accepted (or no spec decode): unchanged.
+    assert fn(runner, "r", req_state, 0, 11, [42], {}) == [42]
+    # Request not in the persistent batch: use the scheduler's full history.
+    full = list(range(100, 114))
+    assert fn(runner, "r", req_state, None, 13, [42], {"r": full}) == [111, 112, 42]
+    # Nothing to recover from: the runner refuses to corrupt its history.
+    with pytest.raises(RuntimeError, match="accepted draft token"):
+        fn(runner, "r", req_state, None, 13, [42], {})

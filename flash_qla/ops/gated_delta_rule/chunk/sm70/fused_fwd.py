@@ -3,8 +3,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
+import importlib.machinery
+import importlib.util
 import os
+import sys
 from pathlib import Path
 
 import torch
@@ -15,6 +19,7 @@ _EXT_LOAD_ERROR: Exception | None = None
 _PREBUILT_EXTENSION = (
     "flash_qla.ops.gated_delta_rule.chunk.sm70.flash_qla_sm70_gdn_strided"
 )
+_PREBUILT_EXTENSION_PATH_ENV = "FLASH_QLA_SM70_PREBUILT_EXTENSION_PATH"
 
 # Avoid CUDA-device auto-detection while distributed workers are initializing.
 # The fallback JIT supports both architectures implemented by this source file.
@@ -22,6 +27,53 @@ _SM70_GENCODE_FLAGS = [
     "-gencode=arch=compute_70,code=sm_70",
     "-gencode=arch=compute_75,code=sm_75",
 ]
+
+
+def _find_matching_site_extension(src: Path):
+    """Reuse an ABI-compatible wheel .so when a source overlay shares identical .cu."""
+    if getattr(importlib.import_module, "__module__", "") != "importlib":
+        return None
+    if not src.is_file():
+        return None
+    try:
+        src_digest = hashlib.sha256(src.read_bytes()).digest()
+        cur_dir = src.parent.parent.resolve()
+    except OSError:
+        return None
+    rel = Path("flash_qla") / "ops" / "gated_delta_rule" / "chunk" / "sm70"
+    for entry in sys.path:
+        if not entry:
+            continue
+        try:
+            cand_dir = (Path(entry) / rel).resolve()
+        except OSError:
+            continue
+        if cand_dir == cur_dir or not cand_dir.is_dir():
+            continue
+        cand_src = cand_dir / "csrc" / "gdn_forward.cu"
+        try:
+            if (
+                not cand_src.is_file()
+                or hashlib.sha256(cand_src.read_bytes()).digest() != src_digest
+            ):
+                continue
+        except OSError:
+            continue
+        for suffix in importlib.machinery.EXTENSION_SUFFIXES:
+            so_path = cand_dir / f"flash_qla_sm70_gdn_strided{suffix}"
+            if not so_path.is_file():
+                continue
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    _PREBUILT_EXTENSION, so_path
+                )
+                if spec is not None and spec.loader is not None:
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    return module
+            except Exception:
+                continue
+    return None
 
 
 def _load_ext():
@@ -35,6 +87,25 @@ def _load_ext():
         ) from _EXT_LOAD_ERROR
     if not torch.cuda.is_available():
         raise RuntimeError("SM70 FlashQLA backend requires CUDA.")
+
+    prebuilt_path = os.environ.get(_PREBUILT_EXTENSION_PATH_ENV)
+    if prebuilt_path:
+        path = Path(prebuilt_path).expanduser()
+        try:
+            if not path.is_file():
+                raise FileNotFoundError(path)
+            spec = importlib.util.spec_from_file_location(_PREBUILT_EXTENSION, path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Cannot load extension spec from {path}")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _EXT = module
+            return _EXT
+        except Exception as exc:
+            _EXT_LOAD_ERROR = exc
+            raise RuntimeError(
+                f"Failed to load {_PREBUILT_EXTENSION_PATH_ENV}={path}."
+            ) from exc
 
     try:
         _EXT = importlib.import_module(_PREBUILT_EXTENSION)
@@ -53,6 +124,10 @@ def _load_ext():
         ) from exc
 
     src = Path(__file__).with_name("csrc") / "gdn_forward.cu"
+    prebuilt_overlay = _find_matching_site_extension(src)
+    if prebuilt_overlay is not None:
+        _EXT = prebuilt_overlay
+        return _EXT
     try:
         _EXT = load(
             name="flash_qla_sm70_gdn_strided",
@@ -258,6 +333,8 @@ def chunk_gated_delta_rule_fwd_sm70_vlk_varlen(
     validate_cu_seqlens: bool = True,
     gate_is_exp: bool = False,
     output: torch.Tensor | None = None,
+    *,
+    native_policy=None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run SM70/SM75 forward with vLLM-only state layout [N, Hv, V, K].
 
@@ -279,7 +356,7 @@ def chunk_gated_delta_rule_fwd_sm70_vlk_varlen(
     )
     if scale is None:
         scale = q.shape[-1] ** -0.5
-    ext = _load_ext()
+    ext = native_policy if native_policy is not None else _load_ext()
     output, final_state = ext.gdn_forward_vlk_varlen(
         q,
         k,
@@ -310,6 +387,8 @@ def gdn_decode_mixed_qkv_global_state_sm70(
     output: torch.Tensor,
     scale: float | None = None,
     use_qk_l2norm_in_kernel: bool = True,
+    *,
+    native_policy=None,
 ) -> torch.Tensor:
     """Run fused SM70 mixed-QKV decode against vLLM global state slots."""
 
@@ -376,7 +455,7 @@ def gdn_decode_mixed_qkv_global_state_sm70(
         raise ValueError("output must have shape [T,Hv,V].")
     if scale is None:
         scale = k_dim**-0.5
-    ext = _load_ext()
+    ext = native_policy if native_policy is not None else _load_ext()
     ext.gdn_decode_mixed_qkv_global_state(
         mixed_qkv,
         a,

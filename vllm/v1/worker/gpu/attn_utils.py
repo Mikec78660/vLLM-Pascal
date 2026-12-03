@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -14,6 +14,12 @@ from vllm.v1.attention.backend import (
     AttentionCGSupport,
     CommonAttentionMetadata,
 )
+from vllm.v1.attention.ops.gdn_state import (
+    CommonGDNSpecMetadata as CommonGDNSpecMetadata,
+)
+from vllm.v1.attention.ops.gdn_state import (
+    compute_common_gdn_attn_metadata as _compute_gdn_metadata,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -25,9 +31,13 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import (
     AttentionGroup,
     add_kv_sharing_layers_to_kv_cache_groups,
+    allocate_host_kv_cache_pool,
     bind_kv_cache,
+    kv_cache_view_page_rows,
     prepare_kernel_block_sizes,
 )
+
+compute_common_gdn_attn_metadata = _compute_gdn_metadata
 
 
 @dataclass(frozen=True)
@@ -150,8 +160,10 @@ def init_attn_backend(
 def _allocate_kv_cache(
     kv_cache_config: KVCacheConfig, shared_layers: dict[str, str], device: torch.device
 ):
-    kv_cache_raw_tensors: dict[str, torch.Tensor] = {}
+    kv_cache_raw_tensors = allocate_host_kv_cache_pool(kv_cache_config, device)
     for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
+        if kv_cache_tensor.host_backed:
+            continue
         tensor = torch.zeros(kv_cache_tensor.size, dtype=torch.int8, device=device)
         for layer_name in kv_cache_tensor.shared_by:
             kv_cache_raw_tensors[layer_name] = tensor
@@ -166,12 +178,25 @@ def _allocate_kv_cache(
     return kv_cache_raw_tensors
 
 
+def _packed_attention_members(
+    kv_cache_config: KVCacheConfig,
+) -> dict[str, tuple[int, int]]:
+    """Map each packed attention layer to (member index, member count)."""
+    packed: dict[str, tuple[int, int]] = {}
+    for tensor in kv_cache_config.kv_cache_tensors:
+        members = getattr(tensor, "packed_members", None) or []
+        for index, layer_name in enumerate(members):
+            packed[layer_name] = (index, len(members))
+    return packed
+
+
 def _reshape_kv_cache(
     attn_groups: Sequence[AttentionGroup],
     kv_cache_raw_tensors: dict[str, torch.Tensor],
     cache_dtype: str,
     kernel_block_sizes: list[int],
     shared_kv_cache_layers: dict[str, str],
+    packed_members: dict[str, tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
     kv_caches: dict[str, Any] = {}
     has_attn, has_mamba = False, False
@@ -181,10 +206,18 @@ def _reshape_kv_cache(
             continue
 
         kv_cache_spec = group.kv_cache_spec
-        if kv_cache_spec.storage_block_size != kv_cache_spec.block_size:
-            # use storage_block_size as the kernel block size for groups
-            # that apply a compression on block size (eg. DeepSeek V4).
-            kernel_block_size = kv_cache_spec.storage_block_size
+        if (
+            isinstance(kv_cache_spec, AttentionSpec)
+            and kv_cache_spec.storage_block_size != kv_cache_spec.block_size
+        ):
+            # Paged-MQA indexers consume 32/64-entry virtual pages inside the
+            # compressed storage block. Backends with physical block tables
+            # (for example QSA side caches) address the whole storage block.
+            kernel_block_size = kv_cache_view_page_rows(
+                kv_cache_spec,
+                kernel_block_sizes[group.kv_cache_group_id],
+                group.backend,
+            )
         else:
             kernel_block_size = kernel_block_sizes[group.kv_cache_group_id]
 
@@ -194,19 +227,25 @@ def _reshape_kv_cache(
                 continue
 
             kv_raw_tensor = kv_cache_raw_tensors[layer_name]
-            assert kv_raw_tensor.numel() % kv_cache_spec.page_size_bytes == 0
-            num_blocks = kv_raw_tensor.numel() // kv_cache_spec.page_size_bytes
+            packed = (packed_members or {}).get(layer_name)
+            member_index, member_count = packed if packed is not None else (0, 1)
+            # A packed physical block holds one page of every member.
+            block_bytes = kv_cache_spec.page_size_bytes * member_count
+            assert kv_raw_tensor.numel() % block_bytes == 0
+            num_blocks = kv_raw_tensor.numel() // block_bytes
 
             if isinstance(kv_cache_spec, AttentionSpec):
                 has_attn = True
-                num_blocks_per_kv_block = kv_cache_spec.block_size // kernel_block_size
+                num_blocks_per_kv_block = (
+                    kv_cache_spec.storage_block_size // kernel_block_size
+                )
                 kernel_num_blocks = num_blocks * num_blocks_per_kv_block
                 kv_cache_shape = group.backend.get_kv_cache_shape(
                     kernel_num_blocks,
                     kernel_block_size,
                     kv_cache_spec.num_kv_heads,
                     kv_cache_spec.head_size,
-                    cache_dtype_str=cache_dtype,
+                    cache_dtype_str=kv_cache_spec.layout_cache_dtype(cache_dtype),
                 )
 
                 # FIXME(woosuk): Add kv_cache_stride_order to all attention backends.
@@ -224,7 +263,35 @@ def _reshape_kv_cache(
 
                 dtype = kv_cache_spec.dtype
                 kv_tensor = kv_raw_tensor.view(dtype)
-                if kv_cache_spec.page_size_padded is not None:
+                if packed is not None:
+                    if kv_cache_spec.page_size_padded is not None:
+                        raise ValueError("Packed attention pages cannot be padded")
+                    if inv_order[0] != 0:
+                        raise ValueError(
+                            "Packed attention pages need the block dimension "
+                            "outermost in physical memory"
+                        )
+                    # Members interleave one kernel block at a time, so member
+                    # j's kernel block k starts (k * count + j) kernel blocks
+                    # into the tensor: a uniform stride of `count` kernel
+                    # blocks with an offset of j. That holds across physical
+                    # block boundaries because each block holds `count` pages.
+                    # A meta tensor gives the strides without allocating.
+                    strides = list(torch.empty(kv_cache_shape, device="meta").stride())
+                    kernel_block_numel = strides[0]
+                    strides[0] = kernel_block_numel * member_count
+                    kv_cache = torch.as_strided(
+                        kv_tensor,
+                        size=kv_cache_shape,
+                        stride=tuple(strides),
+                        storage_offset=kernel_block_numel * member_index,
+                    )
+                elif kv_cache_spec.page_size_padded is not None:
+                    if kernel_num_blocks != num_blocks:
+                        raise ValueError(
+                            "Virtually split compressed KV caches cannot use "
+                            "padded physical pages"
+                        )
                     # Use strided view to handle page_size_bytes that
                     # include padding. This follows the same pattern as
                     # MambaSpec handling in gpu_model_runner.py.
@@ -277,6 +344,7 @@ def _reshape_kv_cache(
             kv_caches=kv_caches,
             kernel_block_sizes=kernel_block_sizes,
             cache_dtype=cache_dtype,
+            packed_members=packed_members,
         )
 
     # Map any sharing layers to their target layer's KV cache.
@@ -291,6 +359,7 @@ def _update_hybrid_attention_layout(
     kv_caches: dict[str, Any],
     kernel_block_sizes: list[int],
     cache_dtype: str,
+    packed_members: dict[str, tuple[int, int]] | None = None,
 ) -> None:
     for group in attn_groups:
         if group.kv_cache_group_id >= len(kernel_block_sizes):
@@ -303,7 +372,7 @@ def _update_hybrid_attention_layout(
             kernel_block_sizes[group.kv_cache_group_id],
             kv_cache_spec.num_kv_heads,
             kv_cache_spec.head_size,
-            cache_dtype_str=cache_dtype,
+            cache_dtype_str=kv_cache_spec.layout_cache_dtype(cache_dtype),
         )
         # if the first dim of the kvcache's layout is already num_blocks, continue
         if block_dim == 0:
@@ -318,6 +387,10 @@ def _update_hybrid_attention_layout(
             if layer_name not in kv_caches:
                 # Shared layer — will be aliased to its target after this pass.
                 continue
+            if layer_name in (packed_members or {}):
+                raise ValueError(
+                    "Packed attention pages need the block dimension first"
+                )
 
             kv_cache = kv_caches[layer_name]
             if kv_cache.shape[0] == 2:
@@ -356,6 +429,7 @@ def init_kv_cache(
         kernel_block_sizes=kernel_block_sizes,
         cache_dtype=cache_dtype,
         shared_kv_cache_layers=shared_kv_cache_layers,
+        packed_members=_packed_attention_members(kv_cache_config),
     )
     bind_kv_cache(kv_caches, forward_context, runner_kv_caches)
     return kv_caches
@@ -389,18 +463,45 @@ def build_attn_metadata(
     positions: torch.Tensor | None = None,
     model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     for_cudagraph_capture: bool = False,
+    causal: bool | torch.Tensor | Mapping[int, bool] = True,
+    prefix_anchor_lens: torch.Tensor | None = None,
+    is_dummy_batch: bool = False,
+    block_tables_cpu: Sequence[Any] | None = None,
+    is_all_prefilling: bool = False,
 ) -> dict[str, Any]:
+    query_start_loc_cpu = query_start_loc_cpu[: num_reqs + 1]
     seq_lens = seq_lens[:num_reqs]
     if dcp_local_seq_lens is not None:
         dcp_local_seq_lens = dcp_local_seq_lens[:num_reqs]
     if seq_lens_cpu_upper_bound is not None:
         seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound[:num_reqs]
+    exact_seq_lens_cpu = (
+        seq_lens_cpu_upper_bound
+        if (is_all_prefilling and not is_dummy_batch and not for_cudagraph_capture)
+        else None
+    )
 
     attn_metadata: dict[str, Any] = {}
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
     for i in range(num_kv_cache_groups):
         block_table = block_tables[i]
+        block_table_cpu = (
+            block_tables_cpu[i][:num_reqs]
+            if (
+                block_tables_cpu is not None
+                and i < len(block_tables_cpu)
+                and not is_dummy_batch
+                and not for_cudagraph_capture
+            )
+            else None
+        )
         slot_mapping = slot_mappings[i]
+        # Hybrid drafters can assign different causality to each KV group.
+        # A Mapping must be resolved here; passing the dict itself into the
+        # backend metadata makes it truthy and silently selects causal kernels.
+        group_causal = (
+            causal if isinstance(causal, (bool, torch.Tensor)) else causal.get(i, True)
+        )
 
         common_attn_metadata_extra_kwargs = (
             model_specific_attn_metadata.get_extra_common_attn_kwargs(i, num_reqs)
@@ -411,6 +512,8 @@ def build_attn_metadata(
             query_start_loc=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
             seq_lens=seq_lens,
+            _seq_lens_cpu=exact_seq_lens_cpu,
+            _block_table_cpu=block_table_cpu,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             max_seq_len=max_seq_len,
             num_reqs=num_reqs,
@@ -418,9 +521,11 @@ def build_attn_metadata(
             max_query_len=max_query_len,
             block_table_tensor=block_table,
             slot_mapping=slot_mapping,
-            causal=True,
+            is_dummy_batch=is_dummy_batch,
+            causal=group_causal,
             dcp_local_seq_lens=dcp_local_seq_lens,
             positions=positions,
+            prefix_anchor_lens=prefix_anchor_lens,
             **common_attn_metadata_extra_kwargs,
         )
 

@@ -67,6 +67,9 @@ class WhisperModelState(ModelState):
             encoder_cache=self.encoder_cache,
             dtype=self.model_config.dtype,
             device=self.device,
+            max_batch_size=getattr(
+                self.model_config.multimodal_config, "mm_encoder_batch_size", 0
+            ),
         )
 
         self.max_encoder_len = getattr(
@@ -161,6 +164,7 @@ class WhisperModelState(ModelState):
             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
             model_specific_attn_metadata=whisper_attn_metadata,
             for_cudagraph_capture=for_capture,
+            prefix_anchor_lens=input_batch.prefix_anchor_lens,
         )
         return attn_metadata
 

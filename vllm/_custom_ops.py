@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from enum import IntEnum
+from functools import lru_cache
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -1372,6 +1374,14 @@ def marlin_int4_fp8_preprocess(
     return torch.ops._C.marlin_int4_fp8_preprocess(qweight, qzeros_or_none, inplace)
 
 
+def prepare_marlin_workspace_policy(device: torch.device) -> None:
+    """Initialize the selected native Marlin provider with its workspace."""
+    if sm70_marlin_available():
+        from vllm._sm70.marlin import bind_marlin_workspace
+
+        bind_marlin_workspace(device)
+
+
 def marlin_gemm(
     a: torch.Tensor,
     c: torch.Tensor | None,
@@ -2466,6 +2476,58 @@ def dsv3_router_gemm(
     return output
 
 
+@lru_cache(maxsize=1)
+def _load_native_sm70_router() -> bool:
+    import importlib
+
+    try:
+        importlib.import_module("vllm._sm70_router_C")
+    except ImportError:
+        return False
+    if not hasattr(torch.ops.vllm_sm70_router, "top10_batch"):
+        return False
+
+    @torch.library.register_fake("vllm_sm70_router::top10_batch")
+    def _top10_batch_fake(
+        weights: torch.Tensor,
+        ids: torch.Tensor,
+        source: torch.Tensor,
+        logits: torch.Tensor,
+    ) -> None:
+        return None
+
+    return True
+
+
+def try_native_router_top10(
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    token_expert_indices: torch.Tensor,
+    gating_output: torch.Tensor,
+) -> bool:
+    num_tokens = gating_output.shape[0]
+    if not (
+        gating_output.is_cuda
+        and gating_output.dtype == torch.float16
+        and gating_output.is_contiguous()
+        and gating_output.shape == (num_tokens, 512)
+        and 1 <= num_tokens <= 64
+        and topk_weights.dtype == torch.float32
+        and topk_ids.dtype == torch.int32
+        and token_expert_indices.dtype == torch.int32
+        and topk_weights.is_contiguous()
+        and topk_ids.is_contiguous()
+        and token_expert_indices.is_contiguous()
+        and current_platform.is_device_capability(70)
+        and _load_native_sm70_router()
+    ):
+        return False
+    torch.ops.vllm_sm70_router.top10_batch(
+        topk_weights, topk_ids, token_expert_indices, gating_output
+    )
+    return True
+
+
 def topk_softmax(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -2963,15 +3025,48 @@ def get_max_shared_memory_per_block_device_attribute(device: int) -> int:
 
 
 # custom ar
+def _maybe_load_sm70_custom_ar_library() -> None:
+    library_path = os.getenv("VLLM_SM70_CUSTOM_AR_LIBRARY")
+    if library_path is not None:
+        torch.ops.load_library(library_path)
+
+
+_maybe_load_sm70_custom_ar_library()
+
+
+def _custom_ar_op(name: str):
+    """Prefer an opt-in SM70 sidecar while retaining main-op fallbacks."""
+    sidecar = torch.ops._C_custom_ar_flashnext
+    if hasattr(sidecar, name):
+        return getattr(sidecar, name)
+    return getattr(torch.ops._C_custom_ar, name)
+
+
+def _custom_ar_owner_namespace():
+    # The opaque communicator belongs to the DSO that initialized it. A new
+    # optional op must not fall through to another DSO with a different ABI.
+    sidecar = torch.ops._C_custom_ar_flashnext
+    return sidecar if hasattr(sidecar, "init_custom_ar") else torch.ops._C_custom_ar
+
+
 def init_custom_ar(
     ipc_tensors: list[torch.Tensor],
     rank_data: torch.Tensor,
     rank: int,
     fully_connected: bool,
 ) -> int:
-    return torch.ops._C_custom_ar.init_custom_ar(
-        ipc_tensors, rank_data, rank, fully_connected
-    )
+    owner = _custom_ar_owner_namespace()
+    if hasattr(owner, "init_custom_ar_configured"):
+        # Preserve the historical Python defaults without publishing them to
+        # the process environment. This compatibility entry is initialization.
+        from vllm.config.collective import CollectiveNativeConfig
+
+        policy = CollectiveNativeConfig()
+        policy.resolve()
+        return owner.init_custom_ar_configured(
+            ipc_tensors, rank_data, rank, fully_connected, list(policy.values)
+        )
+    return owner.init_custom_ar(ipc_tensors, rank_data, rank, fully_connected)
 
 
 def all_reduce(
@@ -2981,7 +3076,7 @@ def all_reduce(
     reg_buffer: int,
     reg_buffer_sz_bytes: int,
 ) -> None:
-    torch.ops._C_custom_ar.all_reduce(fa, inp, out, reg_buffer, reg_buffer_sz_bytes)
+    _custom_ar_op("all_reduce")(fa, inp, out, reg_buffer, reg_buffer_sz_bytes)
 
 
 def sm70_tp2_all_reduce_gemma_rms_norm(
@@ -2995,7 +3090,7 @@ def sm70_tp2_all_reduce_gemma_rms_norm(
     reg_buffer_sz_bytes: int,
     epsilon: float,
 ) -> None:
-    torch.ops._C_custom_ar.sm70_tp2_all_reduce_gemma_rms_norm(
+    _custom_ar_op("sm70_tp2_all_reduce_gemma_rms_norm")(
         fa,
         inp,
         residual,
@@ -3005,6 +3100,13 @@ def sm70_tp2_all_reduce_gemma_rms_norm(
         reg_buffer,
         reg_buffer_sz_bytes,
         epsilon,
+    )
+
+
+def custom_ar_verifier_norm_rows_supported(namespace, rows: int) -> bool:
+    """Older native extensions support only the eight-row verifier layouts."""
+    return rows not in (5, 10, 15, 20, 30, 40) or hasattr(
+        namespace, "sm70_tp4_all_reduce_gemma_rms_norm_mtp"
     )
 
 
@@ -3019,7 +3121,7 @@ def sm70_tp4_all_reduce_gemma_rms_norm(
     reg_buffer_sz_bytes: int,
     epsilon: float,
 ) -> None:
-    torch.ops._C_custom_ar.sm70_tp4_all_reduce_gemma_rms_norm(
+    _custom_ar_op("sm70_tp4_all_reduce_gemma_rms_norm")(
         fa,
         inp,
         residual,
@@ -3032,13 +3134,166 @@ def sm70_tp4_all_reduce_gemma_rms_norm(
     )
 
 
+def sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather(
+    fa: int,
+    inp: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    normalized_out: torch.Tensor,
+    residual_out: torch.Tensor,
+    reg_input_buffer: int,
+    reg_output_buffer: int,
+    reg_buffer_sz_bytes: int,
+    epsilon: float,
+) -> None:
+    _custom_ar_op("sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather")(
+        fa,
+        inp,
+        residual,
+        weight,
+        normalized_out,
+        residual_out,
+        reg_input_buffer,
+        reg_output_buffer,
+        reg_buffer_sz_bytes,
+        epsilon,
+    )
+
+
 def all_reduce_sum2(
     fa: int,
     inp_a: torch.Tensor,
     inp_b: torch.Tensor,
     out: torch.Tensor,
 ) -> None:
-    torch.ops._C_custom_ar.all_reduce_sum2(fa, inp_a, inp_b, out)
+    _custom_ar_op("all_reduce_sum2")(fa, inp_a, inp_b, out)
+
+
+def supports_sm70_qwen38_hc_batch() -> bool:
+    return hasattr(_custom_ar_owner_namespace(), "sm70_qwen38_hc_batch")
+
+
+def supports_sm70_qwen38_hc_local() -> bool:
+    owner = _custom_ar_owner_namespace()
+    return all(
+        hasattr(owner, name)
+        for name in ("sm70_qwen38_hc_down_local", "sm70_qwen38_hc_up_local")
+    )
+
+
+def sm70_qwen38_hc_down_local(input, packed, partials, output, rank) -> None:
+    _custom_ar_owner_namespace().sm70_qwen38_hc_down_local(
+        input, packed, partials, output, rank
+    )
+
+
+def sm70_qwen38_hc_up_local(lora, packed, branches, output, rank) -> None:
+    _custom_ar_owner_namespace().sm70_qwen38_hc_up_local(
+        lora, packed, branches, output, rank
+    )
+
+
+def supports_sm70_qwen38_hc_replicated() -> bool:
+    return hasattr(_custom_ar_owner_namespace(), "sm70_qwen38_hc_replicated")
+
+
+def sm70_qwen38_hc_replicated(x, down, up, partials, lora, output, injection) -> None:
+    _custom_ar_owner_namespace().sm70_qwen38_hc_replicated(
+        x, down, up, partials, lora, output, injection
+    )
+
+
+def sm70_qwen38_hc_batch(
+    fa: int,
+    inp: torch.Tensor,
+    packed_down: torch.Tensor,
+    packed_up: torch.Tensor,
+    partials: torch.Tensor,
+    lora: torch.Tensor,
+    local_output: torch.Tensor,
+    output: torch.Tensor,
+    injection: torch.Tensor,
+    round_down_partials: bool = False,
+    cooperative: bool = False,
+    full_unroll: bool = False,
+    fused_chain: bool = False,
+    cta_split_warps: int = 0,
+) -> None:
+    op = _custom_ar_owner_namespace().sm70_qwen38_hc_batch
+    # Retain the ordinary route with extensions predating CTA split support.
+    supports_split = any(
+        "cta_split_warps" in str(schema) for schema in op._schemas.values()
+    )
+    extra = (cta_split_warps,) if supports_split else ()
+    op(
+        fa,
+        inp,
+        packed_down,
+        packed_up,
+        partials,
+        lora,
+        local_output,
+        output,
+        injection,
+        round_down_partials,
+        cooperative,
+        full_unroll,
+        fused_chain,
+        *extra,
+    )
+
+
+def sm70_qwen38_hc_down_allgather(
+    fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    _custom_ar_owner_namespace().sm70_qwen38_hc_down_allgather(fa, inp, out)
+
+
+def sm70_qwen38_hc_gate_mix(
+    fa: int,
+    local_gate: torch.Tensor,
+    branches: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    _custom_ar_owner_namespace().sm70_qwen38_hc_gate_mix(fa, local_gate, branches, out)
+
+
+def supports_sm70_qwen38_hc_output_allgather() -> bool:
+    return hasattr(_custom_ar_owner_namespace(), "sm70_qwen38_hc_output_allgather")
+
+
+def supports_sm70_qwen38_hc_shard() -> bool:
+    owner = _custom_ar_owner_namespace()
+    return all(
+        hasattr(owner, name)
+        for name in ("sm70_qwen38_hc_down_allgather", "sm70_qwen38_hc_gate_mix")
+    )
+
+
+def sm70_qwen38_hc_output_allgather(
+    fa: int,
+    local_block: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    _custom_ar_owner_namespace().sm70_qwen38_hc_output_allgather(fa, local_block, out)
+
+
+def supports_sm70_qwen38_hc_up_mix_allgather() -> bool:
+    return hasattr(_custom_ar_owner_namespace(), "sm70_qwen38_hc_up_mix_allgather")
+
+
+def sm70_qwen38_hc_up_mix_allgather(
+    fa: int,
+    lora: torch.Tensor,
+    weight: torch.Tensor,
+    branches: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    _custom_ar_owner_namespace().sm70_qwen38_hc_up_mix_allgather(
+        fa, lora, weight, branches, out
+    )
 
 
 def top1_argmax(
@@ -3048,9 +3303,7 @@ def top1_argmax(
     reg_buffer: int,
     reg_buffer_sz_bytes: int,
 ) -> None:
-    torch.ops._C_custom_ar.top1_argmax(
-        fa, input_pair, out, reg_buffer, reg_buffer_sz_bytes
-    )
+    _custom_ar_op("top1_argmax")(fa, input_pair, out, reg_buffer, reg_buffer_sz_bytes)
 
 
 def tile_runtime_all_reduce(
@@ -3063,7 +3316,7 @@ def tile_runtime_all_reduce(
     engine_blocks: int,
     compute_iters: int,
 ) -> None:
-    torch.ops._C_custom_ar.tile_runtime_all_reduce(
+    _custom_ar_op("tile_runtime_all_reduce")(
         fa,
         inp,
         out,
@@ -3086,7 +3339,7 @@ def tile_runtime_all_reduce_engine(
     reducer_blocks: int,
     compute_iters: int,
 ) -> None:
-    torch.ops._C_custom_ar.tile_runtime_all_reduce_engine(
+    _custom_ar_op("tile_runtime_all_reduce_engine")(
         fa,
         inp,
         out,
@@ -3106,7 +3359,7 @@ def tile_runtime_wait_reduce(
     tile_numel: int,
     reducer_blocks: int,
 ) -> None:
-    torch.ops._C_custom_ar.tile_runtime_wait_reduce(
+    _custom_ar_op("tile_runtime_wait_reduce")(
         fa,
         staging,
         out,
@@ -3116,46 +3369,76 @@ def tile_runtime_wait_reduce(
 
 
 def dispose(fa: int) -> None:
-    torch.ops._C_custom_ar.dispose(fa)
+    _custom_ar_op("dispose")(fa)
 
 
 def meta_size() -> int:
-    return torch.ops._C_custom_ar.meta_size()
+    return _custom_ar_op("meta_size")()
+
+
+def sm70_tp2_push_allreduce_buffer_size() -> int:
+    return _custom_ar_op("sm70_tp2_push_allreduce_buffer_size")()
+
+
+def sm70_tp4_push_allreduce_buffer_size() -> int:
+    return _custom_ar_op("sm70_tp4_push_allreduce_buffer_size")()
+
+
+def sm70_tp8_hierarchical_push_allreduce_buffer_size() -> int:
+    return (
+        _custom_ar_owner_namespace().sm70_tp8_hierarchical_push_allreduce_buffer_size()
+    )
 
 
 def register_buffer(fa: int, ipc_tensors: list[int]) -> None:
-    return torch.ops._C_custom_ar.register_buffer(fa, ipc_tensors)
+    return _custom_ar_op("register_buffer")(fa, ipc_tensors)
+
+
+def register_sm70_tp2_push_allreduce_buffer(fa: int, ipc_tensors: list[int]) -> None:
+    _custom_ar_op("register_sm70_tp2_push_allreduce_buffer")(fa, ipc_tensors)
+
+
+def register_sm70_tp4_push_allreduce_buffer(fa: int, ipc_tensors: list[int]) -> None:
+    _custom_ar_op("register_sm70_tp4_push_allreduce_buffer")(fa, ipc_tensors)
+
+
+def register_sm70_tp8_hierarchical_push_allreduce_buffer(
+    fa: int, ipc_tensors: list[int]
+) -> None:
+    _custom_ar_owner_namespace().register_sm70_tp8_hierarchical_push_allreduce_buffer(
+        fa, ipc_tensors
+    )
 
 
 def get_graph_buffer_ipc_meta(fa: int) -> tuple[list[int], list[int]]:
-    return torch.ops._C_custom_ar.get_graph_buffer_ipc_meta(fa)
+    return _custom_ar_op("get_graph_buffer_ipc_meta")(fa)
 
 
 def register_graph_buffers(
     fa: int, handles: list[list[int]], offsets: list[list[int]]
 ) -> None:
-    torch.ops._C_custom_ar.register_graph_buffers(fa, handles, offsets)
+    _custom_ar_op("register_graph_buffers")(fa, handles, offsets)
 
 
 def allocate_shared_buffer_and_handle(size: int) -> tuple[int, torch.Tensor]:
-    return torch.ops._C_custom_ar.allocate_shared_buffer_and_handle(size)
+    return _custom_ar_op("allocate_shared_buffer_and_handle")(size)
 
 
 def open_mem_handle(mem_handle: torch.Tensor):
-    return torch.ops._C_custom_ar.open_mem_handle(mem_handle)
+    return _custom_ar_op("open_mem_handle")(mem_handle)
 
 
 def free_shared_buffer(ptr: int) -> None:
-    torch.ops._C_custom_ar.free_shared_buffer(ptr)
+    _custom_ar_op("free_shared_buffer")(ptr)
 
 
 # quick all reduce
 def init_custom_qr(rank: int, world_size: int, qr_max_size: int | None = None) -> int:
-    return torch.ops._C_custom_ar.init_custom_qr(rank, world_size, qr_max_size)
+    return _custom_ar_op("init_custom_qr")(rank, world_size, qr_max_size)
 
 
 def qr_destroy(fa: int) -> None:
-    torch.ops._C_custom_ar.qr_destroy(fa)
+    _custom_ar_op("qr_destroy")(fa)
 
 
 def qr_all_reduce(
@@ -3165,19 +3448,19 @@ def qr_all_reduce(
     quant_level: int,
     cast_bf2half: bool = False,
 ) -> None:
-    torch.ops._C_custom_ar.qr_all_reduce(fa, inp, out, quant_level, cast_bf2half)
+    _custom_ar_op("qr_all_reduce")(fa, inp, out, quant_level, cast_bf2half)
 
 
 def qr_get_handle(fa: int) -> torch.Tensor:
-    return torch.ops._C_custom_ar.qr_get_handle(fa)
+    return _custom_ar_op("qr_get_handle")(fa)
 
 
 def qr_open_handles(fa: int, handles: list[torch.Tensor]) -> None:
-    return torch.ops._C_custom_ar.qr_open_handles(fa, handles)
+    return _custom_ar_op("qr_open_handles")(fa, handles)
 
 
 def qr_max_size() -> int:
-    return torch.ops._C_custom_ar.qr_max_size()
+    return _custom_ar_op("qr_max_size")()
 
 
 def get_flash_mla_metadata(
@@ -4093,3 +4376,116 @@ if hasattr(torch.ops._C, "minimax_allreduce_rms_qk"):
             torch.empty([token_num, q_size], dtype=qkv.dtype, device=qkv.device),
             torch.empty([token_num, kv_size], dtype=qkv.dtype, device=qkv.device),
         )
+
+
+if hasattr(torch.ops._C, "sm70_ring_atomic_allreduce_out"):
+
+    @register_fake("_C::sm70_ring_atomic_allreduce_out")
+    def _sm70_ring_allreduce_fake(
+        output,
+        input,
+        addresses,
+        counters,
+        rank_order,
+        rank,
+        capacity,
+        block_packets=False,
+    ) -> None:
+        return None
+
+
+if hasattr(torch.ops._C, "sm70_bf16_weight_linear"):
+
+    @register_fake("_C::sm70_bf16_weight_linear")
+    def _sm70_bf16_weight_linear_fake(input, weight):
+        return input.new_empty((input.shape[0], weight.shape[0]))
+
+
+if hasattr(torch.ops._C, "sm70_mtp_moe_bf16_out"):
+
+    @register_fake("_C::sm70_mtp_moe_bf16_out")
+    def _sm70_mtp_moe_bf16_fake(output, input, weight, ids, weights, padded, down):
+        return None
+
+
+def maybe_register_tp2_push_buffer(
+    native,
+    ptr: int,
+    create_shared_buffer,
+    group,
+    logger_obj,
+) -> list[int] | None:
+    if not native.has(
+        "sm70_tp2_push_allreduce_buffer_size",
+        "register_sm70_tp2_push_allreduce_buffer",
+    ):
+        return None
+    push_buffer_size = native.sm70_tp2_push_allreduce_buffer_size()
+    ptrs = create_shared_buffer(push_buffer_size, group=group)
+    native.register_sm70_tp2_push_allreduce_buffer(ptr, ptrs)
+    logger_obj.info(
+        "SM70 TP2 1-stage push all-reduce enabled for FP16 payloads "
+        "through 640 KiB and 1..64-row fused Gemma RMSNorm."
+    )
+    return ptrs
+
+
+def try_create_peer_gemma_norm_runtime(
+    cpu_group,
+    device: torch.device | None,
+    rank: int,
+    world_size: int,
+    ca_comm,
+    *,
+    max_rows: int = 1024,
+):
+    if device is None or not current_platform.is_device_capability(
+        70, device_id=device.index
+    ):
+        return None
+    from vllm._sm70_27b_prefill_ops import Sm7027BPeerRuntime
+
+    return Sm7027BPeerRuntime.try_create(
+        cpu_group, device, rank, world_size, ca_comm, max_rows=max_rows
+    )
+
+
+def maybe_fast_gdn_rmsnorm_gated(
+    attn,
+    core_attn_out: torch.Tensor,
+    z: torch.Tensor,
+    num_tokens: int,
+    layer_name: str,
+    dump_requested: bool,
+) -> torch.Tensor | None:
+    from vllm._sm70_27b_prefill_ops import has_sm70_27b_prefill_ops
+
+    if not (
+        has_sm70_27b_prefill_ops()
+        and hasattr(torch.ops.vllm, "sm70_27b_gdn_rmsnorm_gated")
+        and hasattr(torch.ops.vllm, "sm70_qwen_gdn_rmsnorm_gated_configured")
+        and getattr(attn, "enable_sm70_gdn_rmsnorm_onepass", False)
+        and not getattr(attn, "enable_sm70_dflash2_fused_gdn_norm", False)
+        and core_attn_out.ndim == 3
+        and core_attn_out.shape[2] == 128
+        and core_attn_out.dtype == torch.float16
+        and z.ndim == 3
+        and z.shape == core_attn_out.shape
+        and z.dtype == torch.float16
+        and attn.norm.weight.shape == (128,)
+        and attn.norm.weight.dtype in (torch.float16, torch.float32)
+        and attn.norm.weight.is_contiguous()
+        and attn.norm.group_size is None
+        and attn.norm.norm_before_gate
+        and attn.norm.activation in ("silu", "swish")
+        and not dump_requested
+    ):
+        return None
+    return torch.ops.vllm.sm70_27b_gdn_rmsnorm_gated(
+        core_attn_out,
+        z,
+        attn.norm.weight,
+        float(attn.norm.eps),
+        attn.norm.activation,
+        bool(attn.gdn_policy.projection.rmsnorm_onepass),
+    )

@@ -29,6 +29,54 @@ else:
 logger = init_logger(__name__)
 
 
+def set_high_precision_cuda_matmul_defaults(
+    *, allow_split_k: bool | None = None
+) -> None:
+    """Disable reduced-precision CUDA GEMM reductions for vLLM workers.
+
+    PyTorch enables reduced-precision accumulation/reduction for some FP16 and
+    BF16 GEMMs by default. That is a useful throughput knob for applications
+    that explicitly accept the numerical trade-off, but it is not a safe
+    production default for vLLM: the reduction order is part of the model's
+    numerical behavior and can change logits at batch boundaries. Keep this
+    policy in one place so workers configure it before model loading and graph
+    capture.
+
+    Preserve existing split-K choices unless the caller specifies one. Builds
+    with independent split-K controls accept a reduction/split-K tuple; older
+    builds retain their boolean-only setting. Batch invariant mode requires
+    split-K to stay disabled.
+    """
+    if not torch.cuda.is_available():
+        return
+
+    matmul = torch.backends.cuda.matmul
+    for name in (
+        "allow_fp16_reduced_precision_reduction",
+        "allow_bf16_reduced_precision_reduction",
+    ):
+        split_k_name = f"{name}_split_k"
+        setting: bool | tuple[bool, bool] = False
+        if hasattr(matmul, split_k_name):
+            split_k = (
+                getattr(matmul, split_k_name)
+                if allow_split_k is None
+                else allow_split_k
+            )
+            setting = (False, split_k)
+        setattr(matmul, name, setting)
+
+    # This switch is present in current PyTorch releases and controls whether
+    # FP16 products may accumulate in FP16. Keep the guard for older builds.
+    if hasattr(matmul, "allow_fp16_accumulation"):
+        matmul.allow_fp16_accumulation = False
+
+    logger.info_once(
+        "CUDA matmul precision policy: FP16/BF16 reduced-precision "
+        "reductions and FP16 accumulation are disabled."
+    )
+
+
 STR_DTYPE_TO_TORCH_DTYPE = {
     "float32": torch.float32,
     "half": torch.half,
@@ -55,6 +103,7 @@ TORCH_DTYPE_TO_NUMPY_DTYPE = {
     torch.float32: np.float32,
     torch.float64: np.float64,
     torch.uint8: np.uint8,
+    torch.int8: np.int8,
     torch.int32: np.int32,
     torch.int64: np.int64,
 }
@@ -76,6 +125,7 @@ PIN_MEMORY = "microsoft" not in " ".join(platform.uname()).lower()
 def is_quantized_kv_cache(kv_cache_dtype: str) -> bool:
     return (
         kv_cache_dtype.startswith("fp8")
+        or kv_cache_dtype == "int8"
         or kv_cache_dtype.endswith("per_token_head")
         or kv_cache_dtype == "nvfp4"
     )
@@ -83,7 +133,7 @@ def is_quantized_kv_cache(kv_cache_dtype: str) -> bool:
 
 def kv_cache_uses_per_token_head_scales(kv_cache_dtype: str) -> bool:
     """Return True if *kv_cache_dtype* needs per-token-head scales."""
-    return kv_cache_dtype.endswith("per_token_head")
+    return kv_cache_dtype == "int8" or kv_cache_dtype.endswith("per_token_head")
 
 
 def is_strictly_contiguous(t: torch.Tensor) -> bool:
@@ -840,8 +890,7 @@ def is_torch_equal_or_newer(target: str) -> bool:
 
 def _is_torch_equal(target: str) -> bool:
     assert target.count(".") == 2
-    torch_version = str(torch.__version__)
-    torch_version = version.parse(torch_version)
+    torch_version = version.parse(str(torch.__version__))
     # torch version is like "2.6.0.dev20240101" or "2.6.0.dev20240101+cpu"
     # or "2.6.0+cu128" but never "2.6.0.1"
     return (

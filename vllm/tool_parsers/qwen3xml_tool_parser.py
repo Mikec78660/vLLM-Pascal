@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ast
 import json
+import math
 from collections.abc import Sequence
 from typing import Any
 from xml.parsers.expat import ParserCreate
@@ -20,12 +21,16 @@ from vllm.entrypoints.openai.engine.protocol import (
     FunctionCall,
     ToolCall,
 )
+from vllm.entrypoints.openai.responses.protocol import (
+    ResponsesRequest,
+)
 from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import (
     Tool,
     ToolParser,
 )
+from vllm.tool_parsers.qwen_xml_tool_grammar import adjust_qwen_xml_tool_request
 from vllm.tool_parsers.utils import find_tool_properties
 
 logger = init_logger(__name__)
@@ -66,6 +71,7 @@ class StreamingXMLToolCallParser:
         self.current_param_is_first = False
         self.should_emit_end_newline = False
         self.start_quote_emitted = False
+        self._param_leading_newline_stripped = False
 
         self.streaming_buffer = ""
         self.last_processed_pos = 0
@@ -100,6 +106,9 @@ class StreamingXMLToolCallParser:
 
         self.streaming_buffer += xml_chunk
 
+        # A chunk may close one call and open another. Closing tags in that
+        # chunk must never make the fallback close the newly opened call.
+        initial_call_id = self.current_call_id
         found_elements = self._process_complete_xml_elements()
 
         if found_elements:
@@ -111,6 +120,8 @@ class StreamingXMLToolCallParser:
                 # but didn't generate '}', then complete it
                 if (
                     self.current_call_id is not None
+                    and self.current_call_id == initial_call_id
+                    and self.current_function_open
                     and self.function_end_token in xml_chunk
                 ):
                     # - Added '}' (non-empty parameter ending)
@@ -140,6 +151,7 @@ class StreamingXMLToolCallParser:
                 # but didn't generate final empty delta, then complete it
                 if (
                     self.current_call_id is not None
+                    and self.current_call_id == initial_call_id
                     and self.tool_call_end_token in xml_chunk
                 ):
                     has_toolcall_close = any(
@@ -173,8 +185,8 @@ class StreamingXMLToolCallParser:
             return result_delta
         else:
             # No complete elements, check if there's unoutput text content
-            if self.text_content_buffer and self.tool_call_index == 0:
-                # Has text content but no tool_call yet, output text content
+            if self.text_content_buffer and self.current_call_id is None:
+                # Has text content outside any active tool_call, output it now
                 text_delta = DeltaMessage(content=self.text_content_buffer)
                 self._emit_delta(text_delta)
                 # Clear buffer to avoid duplicate output
@@ -186,9 +198,13 @@ class StreamingXMLToolCallParser:
             # Only execute when still on the same call as when entered,
             # to prevent accidentally closing new calls
             # in multi <tool_call> scenarios
-            if self.current_call_id is not None and (
-                self.function_end_token in xml_chunk
-                or self.tool_call_end_token in xml_chunk
+            if (
+                self.current_call_id is not None
+                and self.current_call_id == initial_call_id
+                and (
+                    self.function_end_token in xml_chunk
+                    or self.tool_call_end_token in xml_chunk
+                )
             ):
                 # Close potentially unclosed element
                 if self.current_param_name:
@@ -251,16 +267,15 @@ class StreamingXMLToolCallParser:
             # Found complete XML element, process it
             try:
                 preprocessed_element = self._preprocess_xml_chunk(element)
-                # Check if this is the first tool_call start
+                # Flush any accumulated text content before starting a tool_call
+                # (preserves ordering for text before the 1st and between calls)
                 if (
                     (
                         preprocessed_element.strip().startswith("<tool_call>")
                         or preprocessed_element.strip().startswith("<function name=")
                     )
-                    and self.tool_call_index == 0
+                    and self.current_call_id is None
                 ) and self.text_content_buffer:
-                    # First tool_call starts,
-                    # output previously collected text content first
                     text_delta = DeltaMessage(content=self.text_content_buffer)
                     self._emit_delta(text_delta)
                     # Clear buffer for potential subsequent text content
@@ -300,7 +315,22 @@ class StreamingXMLToolCallParser:
                 found_any = True
 
             except Exception as e:
-                logger.warning("Error when parsing XML elements: %s", e)
+                # Expat retains an unmatched parameter in its XML stack even
+                # when our value handler has recovered at the next parameter.
+                # Recover only the closing element being processed, so a close
+                # earlier in a burst cannot accidentally finish its next call.
+                closing = element.strip()
+                if self.current_call_id is not None and closing in (
+                    self.function_end_token,
+                    self.tool_call_end_token,
+                ):
+                    if closing == self.tool_call_end_token:
+                        self._end_element("tool_call")
+                    elif self.current_function_open:
+                        self._end_element("function")
+                    found_any = True
+                else:
+                    logger.warning("Error when parsing XML elements: %s", e)
 
             # Update processed position
             self.last_processed_pos = end_pos
@@ -508,9 +538,16 @@ class StreamingXMLToolCallParser:
         original_chunk = chunk
         # If in parameter value accumulation mode
         if self._pre_inside_parameter:
-            # Parameter end: output accumulated raw text
-            # safely then return </parameter>
-            if processed.startswith("</parameter>"):
+            # Parameter end (or implicit close if the model omitted </parameter>
+            # before a sibling parameter / closing function / closing tool_call):
+            # output accumulated raw text safely then return </parameter> (+ tag).
+            is_implicit_close = (
+                processed.startswith("<parameter name=")
+                or processed.startswith("</function")
+                or processed.startswith("</tool_call>")
+                or processed.startswith("<tool_call>")
+            )
+            if processed.startswith("</parameter>") or is_implicit_close:
                 body_text = self._pre_param_buffer
                 # Trigger deferred parsing mode
                 # literal_eval+json output in end_element
@@ -521,55 +558,62 @@ class StreamingXMLToolCallParser:
                 self._pre_param_buffer = ""
                 self._pre_current_param_name = None
                 safe_text = self._escape_xml_special_chars(body_text)
-                return f"{safe_text}</parameter>"
+                if processed.startswith("</parameter>"):
+                    return f"{safe_text}</parameter>"
+                if processed.startswith("<parameter name="):
+                    m = re.match(r'<parameter name="([^"]+)">', processed)
+                    if m:
+                        self._pre_current_param_name = m.group(1)
+                    self._pre_inside_parameter = True
+                    self._pre_param_buffer = ""
+                return f"{safe_text}</parameter>{processed}"
             else:
-                # If this is the first block of content after entering parameter
-                # evaluate if deferred parsing is needed;
-                # If not needed, exit accumulation mode
-                # and pass through directly
-                if self._pre_param_buffer == "":
+                # Evaluate if deferred parsing is needed once we have the first
+                # non-whitespace content block after entering <parameter>, so a
+                # leading newline ("\n") never bypasses object/boolean/numeric deferring.
+                if self._pre_param_buffer.strip() == "":
                     # Get current parameter type
                     param_type = (
                         self._get_param_type(self._pre_current_param_name)
                         if self._pre_current_param_name
                         else "string"
                     )
-                    # Only these types need deferred parsing to
-                    # handle Python literals containing single quotes
-                    is_object_type = param_type in ["object"]
+                    pt_lower = param_type.strip().lower()
+                    # Always defer booleans, numbers (avoids "0."+"00005" -> "0e-05",
+                    # "1e-"+"3" -> "1e-01", and empty numeric invalid JSON),
+                    # objects (avoids single-quote split across "{" + "'k': 1}"),
+                    # and complex array/dict/list types.
+                    is_bool_type = pt_lower in ["boolean", "bool", "binary"]
+                    is_numeric_type = (
+                        pt_lower.startswith("int")
+                        or pt_lower.startswith("uint")
+                        or pt_lower.startswith("long")
+                        or pt_lower.startswith("short")
+                        or pt_lower.startswith("unsigned")
+                        or pt_lower.startswith("num")
+                        or pt_lower.startswith("float")
+                    )
+                    is_object_type = pt_lower in ["object"]
                     is_complex_type = (
-                        param_type in ["array", "arr", "sequence"]
-                        or param_type.startswith("dict")
-                        or param_type.startswith("list")
+                        pt_lower in ["array", "arr", "sequence"]
+                        or pt_lower.startswith("dict")
+                        or pt_lower.startswith("list")
                     )
 
-                    # Only delay when contains container symbols
-                    # and has single quotes and is complex type
-                    has_container_hint = (
-                        ("[" in original_chunk)
-                        or ("{" in original_chunk)
-                        or ("(" in original_chunk)
+                    candidate_text = self._pre_param_buffer + original_chunk
+                    need_defer = (
+                        is_complex_type
+                        or is_bool_type
+                        or is_numeric_type
+                        or is_object_type
                     )
-
-                    # Determine if deferred parsing is needed
-                    need_defer = False
-                    if is_complex_type:
-                        # Complex type, always need deferred parsing
-                        need_defer = True
-                    elif (
-                        is_object_type
-                        and has_container_hint
-                        and ("'" in original_chunk)
-                    ):
-                        # Object type with container symbols
-                        # and single quotes, need deferred parsing
-                        need_defer = True
 
                     if not need_defer:
                         # No need for deferred parsing,
                         # exit parameter mode directly
                         self._pre_inside_parameter = False
-                        return self._escape_xml_special_chars(original_chunk)
+                        self._pre_param_buffer = ""
+                        return self._escape_xml_special_chars(candidate_text)
                 self._pre_param_buffer += original_chunk
                 return ""
 
@@ -666,6 +710,7 @@ class StreamingXMLToolCallParser:
             self.current_param_value = ""
             self.current_param_value_converted = ""
             self.start_quote_emitted = False  # Reset start quote flag
+            self._param_leading_newline_stripped = False
 
             # Only output parameter name and colon,
             # don't output quotes
@@ -726,10 +771,12 @@ class StreamingXMLToolCallParser:
 
             param_type = self._get_param_type(self.current_param_name)
 
-            # Check if this is the first time receiving data for this parameter
-            # If this is the first packet of data and starts with \n, remove \n
-            if not self.current_param_value and data.startswith("\n"):
-                data = data[1:]
+            # Strip at most one leading \n right after <parameter=...>; do not
+            # keep stripping subsequent intentional blank-line chunks.
+            if not self._param_leading_newline_stripped:
+                self._param_leading_newline_stripped = True
+                if data.startswith("\n"):
+                    data = data[1:]
 
             # Output start quote for string type (if not already output)
             if (
@@ -821,11 +868,35 @@ class StreamingXMLToolCallParser:
                         raw_for_parse = raw_text + "\n"
                     else:
                         raw_for_parse = raw_text
-                    try:
-                        parsed_value = json.loads(raw_for_parse)
-                    except json.JSONDecodeError:
-                        parsed_value = ast.literal_eval(raw_for_parse)
-                    output_arguments = json.dumps(parsed_value, ensure_ascii=False)
+                    stripped_raw = raw_for_parse.strip()
+                    param_type_deferred = (
+                        self._get_param_type(param_name).strip().lower()
+                    )
+                    is_deferred_scalar = (
+                        param_type_deferred in ["boolean", "bool", "binary"]
+                        or param_type_deferred.startswith("int")
+                        or param_type_deferred.startswith("uint")
+                        or param_type_deferred.startswith("long")
+                        or param_type_deferred.startswith("short")
+                        or param_type_deferred.startswith("unsigned")
+                        or param_type_deferred.startswith("num")
+                        or param_type_deferred.startswith("float")
+                    )
+                    if is_deferred_scalar:
+                        if stripped_raw == "":
+                            parsed_value = None
+                        else:
+                            parsed_value = self._convert_param_value(
+                                stripped_raw, param_type_deferred
+                            )
+                    else:
+                        try:
+                            parsed_value = json.loads(stripped_raw)
+                        except json.JSONDecodeError:
+                            parsed_value = ast.literal_eval(stripped_raw)
+                    output_arguments = json.dumps(
+                        parsed_value, ensure_ascii=False, allow_nan=False
+                    )
                 except Exception:
                     # Fallback: output as string as-is
                     output_arguments = json.dumps(raw_text, ensure_ascii=False)
@@ -1048,12 +1119,11 @@ class StreamingXMLToolCallParser:
         Returns:
             Converted value
         """
-        if param_value.lower() == "null":
-            return None
-
         param_type = param_type.strip().lower()
         if param_type in ["string", "str", "text", "varchar", "char", "enum"]:
             return param_value
+        if param_value.lower() == "null":
+            return None
         elif (
             param_type.startswith("int")
             or param_type.startswith("uint")
@@ -1068,21 +1138,27 @@ class StreamingXMLToolCallParser:
                     "Parsed value '%s' of parameter '%s' is not an integer "
                     "in tool '%s', degenerating to string.",
                     param_value,
+                    self.current_param_name,
+                    self.current_function_name,
                 )
             return param_value
         elif param_type.startswith("num") or param_type.startswith("float"):
             try:
                 float_param_value: float = float(param_value)
+                if not math.isfinite(float_param_value):
+                    return param_value
                 return (
                     float_param_value
                     if float_param_value - int(float_param_value) != 0
                     else int(float_param_value)
                 )
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
                 logger.warning(
                     "Parsed value '%s' of parameter '%s' is not a float "
                     "in tool '%s', degenerating to string.",
                     param_value,
+                    self.current_param_name,
+                    self.current_function_name,
                 )
             return param_value
         elif param_type in ["boolean", "bool", "binary"]:
@@ -1101,8 +1177,15 @@ class StreamingXMLToolCallParser:
         Returns:
             Converted string for streaming output
         """
+        param_type = param_type.strip().lower()
+        if converted_value is None:
+            return (
+                ""
+                if param_type in ["string", "str", "text", "varchar", "char", "enum"]
+                else "null"
+            )
         # Check if value is empty, but exclude numeric 0
-        if converted_value is None or converted_value == "":
+        if converted_value == "":
             return ""
 
         if param_type in ["string", "str", "text", "varchar", "char", "enum"]:
@@ -1138,6 +1221,7 @@ class StreamingXMLToolCallParser:
         self.current_param_is_first = False
         self.should_emit_end_newline = False
         self.start_quote_emitted = False
+        self._param_leading_newline_stripped = False
         self.text_content_buffer = ""
 
         # Reset preprocessing and deferred parsing state
@@ -1152,20 +1236,96 @@ class Qwen3XMLToolParser(ToolParser):
     def __init__(self, tokenizer: TokenizerLike, tools: list[Tool] | None = None):
         super().__init__(tokenizer, tools)
         self.parser = StreamingXMLToolCallParser()
+        self._dual_helper: Any = None
 
         # Add missing attributes for compatibility with serving_chat.py
         self.prev_tool_call_arr: list[dict] = []
         self.streamed_args_for_tool: list[str] = []
+        self._streaming_use_dual: bool = False
 
-        logger.info(
+        logger.info_once(
             "vLLM Successfully import tool parser %s !", self.__class__.__name__
         )
+
+    _uses_qwen_xml_tool_grammar = True
+
+    def _get_dual_helper(self):
+        """Lazily build a vocab-free Qwen3CoderToolParser for dual XML+JSON parsing."""
+        if self._dual_helper is None:
+            from vllm.tool_parsers.qwen3coder_tool_parser import Qwen3CoderToolParser
+
+            helper = object.__new__(Qwen3CoderToolParser)
+            helper.model_tokenizer = self.model_tokenizer
+            helper.tools = self.tools
+            helper.current_tool_name_sent = False
+            helper.prev_tool_call_arr = []
+            helper.current_tool_id = None
+            helper.streamed_args_for_tool = []
+            helper.tool_call_start_token = "<tool_call>"
+            helper.tool_call_end_token = "</tool_call>"
+            helper.tool_call_prefix = "<function="
+            helper.function_end_token = "</function>"
+            helper.parameter_prefix = "<parameter="
+            helper.parameter_end_token = "</parameter>"
+            helper.tool_call_start_token_id = None
+            helper.tool_call_end_token_id = None
+            helper.failed_count = 0
+            helper._reset_streaming_state()
+            self._dual_helper = helper
+        else:
+            self._dual_helper.tools = self.tools
+        return self._dual_helper
+
+    def _needs_dual_parser(self, text: str) -> bool:
+        """Return True when text contains JSON ``<tool_call>`` or nested tool tags."""
+        helper = self._get_dual_helper()
+        blocks = helper._scan_tool_blocks(text, is_complete=False)
+        for blk in blocks:
+            if blk.kind == "json":
+                return True
+            if blk.kind == "xml":
+                body = text[
+                    blk.body_start : blk.body_end
+                    if blk.body_end is not None
+                    else len(text)
+                ]
+                if "<tool_call>" in body or "<function=" in body[len("<function=") :]:
+                    return True
+        return False
+
+    def adjust_request(
+        self,
+        request: ChatCompletionRequest | ResponsesRequest,
+    ) -> ChatCompletionRequest | ResponsesRequest:
+        if adjust_qwen_xml_tool_request(request, logger):
+            return request
+        return super().adjust_request(request)
 
     def extract_tool_calls(
         self,
         model_output: str,
         request: ChatCompletionRequest,
     ) -> ExtractedToolCallInformation:
+        helper = self._get_dual_helper()
+        scanned_blocks = helper._scan_tool_blocks(model_output, is_complete=True)
+        if not scanned_blocks:
+            self.prev_tool_call_arr = []
+            self.streamed_args_for_tool = []
+            return ExtractedToolCallInformation(
+                tool_calls=[],
+                tools_called=False,
+                content=model_output,
+            )
+        if self._needs_dual_parser(model_output):
+            helper.prev_tool_call_arr = []
+            helper.streamed_args_for_tool = []
+            extracted = helper.extract_tool_calls(model_output, request)
+            self.prev_tool_call_arr = list(helper.prev_tool_call_arr)
+            self.streamed_args_for_tool = [
+                tc.function.arguments for tc in extracted.tool_calls
+            ]
+            return extracted
+
         self.parser.reset_streaming_state()
         # Reset tool call tracking arrays for new extraction
         self.prev_tool_call_arr = []
@@ -1242,6 +1402,26 @@ class Qwen3XMLToolParser(ToolParser):
             self.prev_tool_call_arr = []
             self.streamed_args_for_tool = []
             self.parser.set_tools(self.tools)
+            self._streaming_use_dual = True
+            helper = self._get_dual_helper()
+            helper.prev_tool_call_arr = []
+            helper.streamed_args_for_tool = []
+            helper._reset_streaming_state()
+
+        if self._streaming_use_dual:
+            helper = self._get_dual_helper()
+            delta = helper.extract_tool_calls_streaming(
+                previous_text,
+                current_text,
+                delta_text,
+                previous_token_ids,
+                current_token_ids,
+                delta_token_ids,
+                request,
+            )
+            self.prev_tool_call_arr = helper.prev_tool_call_arr
+            self.streamed_args_for_tool = helper.streamed_args_for_tool
+            return delta
 
         # Model sometimes outputs separately causing delta_text to be empty.
         # If there were tool_calls before and all current tool_calls have ended,

@@ -1,141 +1,67 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import os
 from collections.abc import Set as AbstractSet
 from dataclasses import replace
 from itertools import product
 
-from vllm import envs
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.forward_context import BatchDescriptor
+from vllm.config.execution_policy import flash_v100_policy, graph_policy
+from vllm.forward_context import (
+    CUDAGRAPH_VARIANT_DEFAULT,
+    CUDAGRAPH_VARIANT_LONG_CONTEXT,
+    BatchDescriptor,
+)
 from vllm.logger import init_logger
 from vllm.lora.utils import get_captured_lora_counts
+from vllm.model_executor.models.graph_contract import model_graph_contract
 from vllm.platforms import current_platform
+from vllm.platforms.sm70.graph_policy import (
+    fp8_decode_shape,
+    parse_context_buckets,
+    resolve_graph_plan,
+)
 
 logger = init_logger(__name__)
 
+_SM70_FP8_KV_BATCH_CONTEXT_SIZES = frozenset((4, 8, 16))
+_SM70_FP8_KV_LONG_CONTEXT_MIN_SEQ_LEN = 16384
+_SM70_E4M3_B1_WAVE_LONG_CONTEXT_MIN_SEQ_LEN = 49152
+
 
 def _get_sm70_context_buckets(env_name: str) -> tuple[int, ...]:
-    """Parse optional one-request attention graph context buckets."""
-    raw = os.getenv(env_name, "").strip()
-    if not raw:
-        return ()
-
-    try:
-        buckets = tuple(sorted({int(value.strip()) for value in raw.split(",")}))
-    except ValueError as exc:
-        raise ValueError(
-            f"{env_name} must be a comma-separated list of positive integers, "
-            f"got {raw!r}"
-        ) from exc
-    if not buckets or buckets[0] <= 0:
-        raise ValueError(f"{env_name} must contain only positive integers, got {raw!r}")
-    return buckets
+    policy = graph_policy()
+    field = next(field for field, alias in policy.aliases.items() if alias == env_name)
+    return parse_context_buckets(getattr(policy, field), env_name)
 
 
-def _get_sm70_dsv4_decode_context_buckets(
-    vllm_config: VllmConfig,
-) -> tuple[int, ...]:
-    env_name = "VLLM_SM70_DSV4_DECODE_CONTEXT_BUCKETS"
-    if env_name in os.environ:
-        return _get_sm70_context_buckets(env_name)
-    if vllm_config.speculative_config is not None:
-        return ()
+def _get_sm70_dsv4_decode_context_buckets(vllm_config):
+    return resolve_graph_plan(vllm_config).compressed_buckets
 
-    model_config = vllm_config.model_config
-    architectures = getattr(model_config, "architectures", ())
-    if not isinstance(architectures, (list, tuple)) or (
-        "DeepseekV4ForCausalLM" not in architectures
-    ):
-        return ()
-    if not (
-        current_platform.is_cuda() and current_platform.is_device_capability((7, 0))
-    ):
-        return ()
 
-    hf_config = model_config.hf_config
-    topk_tokens = getattr(hf_config, "index_topk", None)
-    compress_ratios = getattr(hf_config, "compress_ratios", None)
-    if not isinstance(topk_tokens, int) or not isinstance(
-        compress_ratios, (list, tuple)
-    ):
-        return ()
-    positive_ratios = [
-        ratio for ratio in compress_ratios if isinstance(ratio, int) and ratio > 0
-    ]
-    if not positive_ratios:
-        return ()
+def _get_sm70_fp8_kv_decode_context_buckets(vllm_config):
+    return resolve_graph_plan(vllm_config).fp8_buckets
 
-    bucket = topk_tokens * min(positive_ratios)
-    if bucket <= 0 or model_config.max_model_len <= bucket:
-        return ()
-    logger.info_once(
-        "Auto-enabling the SM70 DeepSeek V4 short-context decode CUDA graph "
-        "at %d tokens. Set %s explicitly to override or to an empty value "
-        "to disable.",
-        bucket,
-        env_name,
+
+def _sm70_fp8_kv_batch_context_routing_enabled(vllm_config):
+    return resolve_graph_plan(vllm_config).batch_context_routing
+
+
+def _is_sm70_fp8_kv_decode_shape(
+    vllm_config,
+    *,
+    q_per_kv_values,
+    cache_dtypes=("fp8_e5m2",),
+    backend_names=("FLASH_ATTN_V100", "FLASHINFER_SM70"),
+):
+    return fp8_decode_shape(
+        model_graph_contract(vllm_config),
+        sm70=current_platform.is_cuda()
+        and current_platform.is_device_capability((7, 0)),
+        enabled=flash_v100_policy(vllm_config).enabled,
+        ratios=q_per_kv_values,
+        cache_dtypes=cache_dtypes,
+        backends=backend_names,
     )
-    return (bucket,)
-
-
-def _get_sm70_fp8_kv_decode_context_buckets(
-    vllm_config: VllmConfig,
-) -> tuple[int, ...]:
-    """Select a scalar-only short graph for the SM70 E5M2 D256 route."""
-    env_name = "VLLM_SM70_FP8_KV_DECODE_CONTEXT_BUCKETS"
-    if env_name in os.environ:
-        return _get_sm70_context_buckets(env_name)
-    if vllm_config.speculative_config is not None:
-        return ()
-    if not (
-        current_platform.is_cuda() and current_platform.is_device_capability((7, 0))
-    ):
-        return ()
-    if not envs.VLLM_SM70_FLASH_ATTN_V100:
-        return ()
-
-    cache_config = getattr(vllm_config, "cache_config", None)
-    if getattr(cache_config, "cache_dtype", None) != "fp8_e5m2":
-        return ()
-
-    attention_config = getattr(vllm_config, "attention_config", None)
-    attention_backend = getattr(attention_config, "backend", None)
-    attention_backend_name = getattr(attention_backend, "name", attention_backend)
-    if attention_backend is not None and attention_backend_name not in (
-        "FLASH_ATTN_V100",
-        "FLASHINFER_SM70",
-    ):
-        return ()
-
-    model_config = vllm_config.model_config
-    hf_text_config = getattr(model_config, "hf_text_config", None)
-    num_attention_heads = getattr(hf_text_config, "num_attention_heads", None)
-    num_key_value_heads = getattr(hf_text_config, "num_key_value_heads", None)
-    head_dim = getattr(hf_text_config, "head_dim", None)
-    if not (
-        isinstance(num_attention_heads, int)
-        and isinstance(num_key_value_heads, int)
-        and num_key_value_heads > 0
-        and num_attention_heads % num_key_value_heads == 0
-        and num_attention_heads // num_key_value_heads in (6, 8)
-        and head_dim == 256
-    ):
-        return ()
-
-    bucket = 8192
-    max_model_len = getattr(model_config, "max_model_len", None)
-    if not isinstance(max_model_len, int) or max_model_len <= bucket:
-        return ()
-    logger.info_once(
-        "Auto-enabling the SM70 E5M2 KV short-context decode CUDA graph "
-        "at %d tokens. This keeps the short D256 GQA graph scalar-only while "
-        "the unbounded graph retains the long-context XQA routes. Set %s "
-        "explicitly to override or to an empty value to disable.",
-        bucket,
-        env_name,
-    )
-    return (bucket,)
 
 
 class CudagraphDispatcher:
@@ -165,16 +91,18 @@ class CudagraphDispatcher:
             if not self.vllm_config.speculative_config
             else 1 + self.vllm_config.speculative_config.num_speculative_tokens
         )
-        self.sm70_mtp_context_buckets = _get_sm70_context_buckets(
-            "VLLM_SM70_MTP_CONTEXT_BUCKETS"
-        )
-        self.sm70_dsv4_decode_context_buckets = _get_sm70_dsv4_decode_context_buckets(
-            vllm_config
-        )
-        self.sm70_fp8_kv_decode_context_buckets = (
-            _get_sm70_fp8_kv_decode_context_buckets(vllm_config)
-        )
+        self._graph_plan = resolve_graph_plan(vllm_config)
+        from vllm.runtime_resources import runtime_resources_for
+
+        runtime_resources_for(vllm_config)["graph_execution_plan"] = self._graph_plan
+        self.sm70_mtp_context_buckets = self._graph_plan.mtp_buckets
+        self.sm70_dsv4_decode_context_buckets = self._graph_plan.compressed_buckets
+        self.sm70_fp8_kv_decode_context_buckets = self._graph_plan.fp8_buckets
+        self.sm70_fp8_kv_batch_context_routing = self._graph_plan.batch_context_routing
+        self.sm70_e4m3_b1_wave_context_routing = self._graph_plan.wave_context_routing
+        self.sm70_e4m3_b1_wave_context_min_seq_len = self._graph_plan.wave_min_seq_len
         self._logged_sm70_context_bucket = False
+        self._logged_sm70_batch_context_variant = False
 
         # Dict to store valid cudagraph dispatching keys.
         self.cudagraph_keys: dict[CUDAGraphMode, set[BatchDescriptor]] = {
@@ -309,7 +237,9 @@ class CudagraphDispatcher:
 
     def _active_context_buckets(self) -> tuple[int, ...]:
         if self.uniform_decode_query_len > 1:
-            return self.sm70_mtp_context_buckets
+            if self._graph_plan.mtp_explicit:
+                return self.sm70_mtp_context_buckets
+            return self.sm70_dsv4_decode_context_buckets
         return tuple(
             sorted(
                 set(self.sm70_dsv4_decode_context_buckets)
@@ -317,24 +247,70 @@ class CudagraphDispatcher:
             )
         )
 
+    def _is_batch_context_variant_descriptor(
+        self,
+        batch_descriptor: BatchDescriptor,
+    ) -> bool:
+        return bool(
+            self.sm70_fp8_kv_batch_context_routing
+            and batch_descriptor.uniform
+            and batch_descriptor.num_reqs is not None
+            and batch_descriptor.num_tokens == batch_descriptor.num_reqs
+            and (
+                batch_descriptor.num_reqs in _SM70_FP8_KV_BATCH_CONTEXT_SIZES
+                or (
+                    self.sm70_e4m3_b1_wave_context_routing
+                    and batch_descriptor.num_reqs == 1
+                )
+            )
+        )
+
+    def _batch_context_variant_min_seq_len(
+        self,
+        batch_descriptor: BatchDescriptor,
+    ) -> int:
+        if self.sm70_e4m3_b1_wave_context_routing and batch_descriptor.num_reqs == 1:
+            return self.sm70_e4m3_b1_wave_context_min_seq_len
+        return _SM70_FP8_KV_LONG_CONTEXT_MIN_SEQ_LEN
+
+    def _context_buckets_for_descriptor(
+        self,
+        batch_descriptor: BatchDescriptor,
+    ) -> tuple[int, ...]:
+        from vllm.sm70_profiles.cudagraph_policy import context_buckets_for_descriptor
+
+        return context_buckets_for_descriptor(
+            self._graph_plan,
+            self.uniform_decode_query_len,
+            self.cudagraph_mode,
+            batch_descriptor,
+        )
+
     @property
     def has_attention_context_buckets(self) -> bool:
         return bool(self._active_context_buckets())
 
-    def _add_context_bucket_keys(self, batch_descriptor: BatchDescriptor) -> None:
-        """Add bounded graphs only for a single uniform-decode request."""
-        context_buckets = self._active_context_buckets()
-        if (
-            not context_buckets
-            or not batch_descriptor.uniform
-            or batch_descriptor.num_tokens != self.uniform_decode_query_len
-        ):
-            return
+    @property
+    def has_attention_context_specialization(self) -> bool:
+        return bool(
+            self.has_attention_context_buckets or self.sm70_fp8_kv_batch_context_routing
+        )
 
+    def _add_context_bucket_keys(self, batch_descriptor: BatchDescriptor) -> None:
+        """Add attention-specialized graphs for this exact descriptor."""
+        context_buckets = self._context_buckets_for_descriptor(batch_descriptor)
         for bucket in context_buckets:
             self.add_cudagraph_key(
                 CUDAGraphMode.FULL,
                 replace(batch_descriptor, attention_context_bucket=bucket),
+            )
+        if self._is_batch_context_variant_descriptor(batch_descriptor):
+            self.add_cudagraph_key(
+                CUDAGraphMode.FULL,
+                replace(
+                    batch_descriptor,
+                    graph_variant=CUDAGRAPH_VARIANT_LONG_CONTEXT,
+                ),
             )
 
     def _get_context_bucket_descriptor(
@@ -342,14 +318,23 @@ class CudagraphDispatcher:
         batch_descriptor: BatchDescriptor,
         attention_context_len: int | None,
     ) -> BatchDescriptor:
-        """Return a bounded graph key only when its capacity is sufficient."""
-        context_buckets = self._active_context_buckets()
+        """Return the graph specialization selected by the active context."""
+        if (
+            attention_context_len is not None
+            and attention_context_len
+            >= self._batch_context_variant_min_seq_len(batch_descriptor)
+            and self._is_batch_context_variant_descriptor(batch_descriptor)
+        ):
+            return replace(
+                batch_descriptor,
+                graph_variant=CUDAGRAPH_VARIANT_LONG_CONTEXT,
+            )
+
+        context_buckets = self._context_buckets_for_descriptor(batch_descriptor)
         if (
             attention_context_len is None
             or attention_context_len <= 0
             or not context_buckets
-            or not batch_descriptor.uniform
-            or batch_descriptor.num_tokens != self.uniform_decode_query_len
         ):
             return batch_descriptor
 
@@ -383,8 +368,8 @@ class CudagraphDispatcher:
         # guarantee all keys would be used. For example, if we allow lazy
         # capturing in future PR, some keys may never be triggered.
         skip_sm70_mixed_capture = (
-            envs.VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH
-            and envs.VLLM_SM70_FLASH_V100_0DOT3_DECODE_ONLY_CAPTURE
+            self.vllm_config.compilation_config.runtime.compile_graph
+            and self._graph_plan.decode_only_capture
             and cudagraph_mode == CUDAGraphMode.FULL_AND_PIECEWISE
         )
         if skip_sm70_mixed_capture:
@@ -412,6 +397,8 @@ class CudagraphDispatcher:
                 if cudagraph_mode.mixed_mode() == CUDAGraphMode.PIECEWISE:
                     batch_desc = replace(batch_desc, num_reqs=None, uniform=False)
                 self.add_cudagraph_key(cudagraph_mode.mixed_mode(), batch_desc)
+                if cudagraph_mode.mixed_mode() == CUDAGraphMode.FULL:
+                    self._add_context_bucket_keys(batch_desc)
 
         # if decode cudagraph mode is FULL, and we don't already have mixed
         # mode full cudagraphs then add them here.
@@ -537,6 +524,17 @@ class CudagraphDispatcher:
                         batch_desc_to_check,
                     )
                     self._logged_sm70_context_bucket = True
+                if (
+                    batch_desc_to_check.graph_variant == CUDAGRAPH_VARIANT_LONG_CONTEXT
+                    and not self._logged_sm70_batch_context_variant
+                ):
+                    logger.info(
+                        "Using SM70 long-context XQA CUDA graph: "
+                        "context=%d descriptor=%s",
+                        attention_context_len,
+                        batch_desc_to_check,
+                    )
+                    self._logged_sm70_batch_context_variant = True
                 return CUDAGraphMode.FULL, batch_desc_to_check
             # A bounded graph might be absent because capture-size policy
             # excluded it. Preserve the existing full-context graph then.
@@ -575,16 +573,32 @@ class CudagraphDispatcher:
             if descs:
                 # Capture the generic full-context graph before smaller
                 # context-specialized graphs so its allocations seed the pool.
-                descs.sort(
-                    key=lambda d: (
-                        d.num_tokens,
-                        d.attention_context_bucket
-                        if d.attention_context_bucket is not None
-                        else float("inf"),
-                        d.num_active_loras,
-                    ),
-                    reverse=True,
-                )
+                if self.sm70_fp8_kv_batch_context_routing:
+                    # Preserve the rollback graph capture order before adding
+                    # long-context variants. This keeps baseline graph memory
+                    # allocation and warmup behavior reproducible.
+                    descs.sort(
+                        key=lambda d: (
+                            d.graph_variant == CUDAGRAPH_VARIANT_DEFAULT,
+                            d.num_tokens,
+                            d.attention_context_bucket
+                            if d.attention_context_bucket is not None
+                            else float("inf"),
+                            d.num_active_loras,
+                        ),
+                        reverse=True,
+                    )
+                else:
+                    descs.sort(
+                        key=lambda d: (
+                            d.num_tokens,
+                            d.attention_context_bucket
+                            if d.attention_context_bucket is not None
+                            else float("inf"),
+                            d.num_active_loras,
+                        ),
+                        reverse=True,
+                    )
                 result.append((mode, descs))
 
         return result

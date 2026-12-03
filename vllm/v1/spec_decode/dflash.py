@@ -4,7 +4,6 @@
 import os
 import time
 from collections.abc import Iterable
-from dataclasses import replace
 from typing import Any
 
 import torch
@@ -12,11 +11,13 @@ from typing_extensions import override
 
 from vllm import envs
 from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.config.utils import replace
 from vllm.forward_context import set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
 from vllm.triton_utils import triton
+from vllm.utils.torch_utils import is_quantized_kv_cache
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import KVCacheConfig, UniformTypeKVCacheSpecs
 from vllm.v1.sample.metadata import SamplingMetadata
@@ -55,6 +56,32 @@ def _ddtree_worker_profile_enabled() -> bool:
 
 
 class DFlashProposer(SpecDecodeBaseProposer):
+    @override
+    def _create_draft_vllm_config(self) -> VllmConfig:
+        base = super()._create_draft_vllm_config()
+        if (
+            self.speculative_config.kv_cache_dtype is None
+            and is_quantized_kv_cache(str(base.cache_config.cache_dtype))
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(70)
+        ):
+            logger.info_once(
+                "Using FP16 draft KV cache for SM70 DFlash DDTree while the "
+                "target uses %s.",
+                base.cache_config.cache_dtype,
+            )
+            base = replace(
+                base,
+                cache_config=replace(base.cache_config, cache_dtype="auto"),
+            )
+        return replace(
+            base,
+            attention_config=replace(
+                base.attention_config,
+                use_non_causal=not self.dflash_causal,
+            ),
+        )
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -63,7 +90,7 @@ class DFlashProposer(SpecDecodeBaseProposer):
     ):
         assert vllm_config.speculative_config is not None
         assert (
-            vllm_config.speculative_config.use_dflash()
+            vllm_config.speculative_config.use_dflash_ddtree()
             or vllm_config.speculative_config.use_dspark()
         )
         super().__init__(
@@ -321,17 +348,6 @@ class DFlashProposer(SpecDecodeBaseProposer):
             "dflash_prepare_next_token",
             "dflash_prepare_inputs",
             "dflash_expand_inputs",
-        )
-
-    @override
-    def _create_draft_vllm_config(self) -> VllmConfig:
-        base = super()._create_draft_vllm_config()
-        return replace(
-            base,
-            attention_config=replace(
-                base.attention_config,
-                use_non_causal=not self.dflash_causal,
-            ),
         )
 
     @override
@@ -755,7 +771,10 @@ class DFlashProposer(SpecDecodeBaseProposer):
         has_num_rejected = num_rejected_tokens_gpu is not None
         start_event = None
         end_event = None
-        if envs.VLLM_DFLASH_PROFILE and self.device.type == "cuda":
+        if (
+            self._diagnostics.trace.dflash.value("profile")
+            and self.device.type == "cuda"
+        ):
             start_event = torch.cuda.Event(enable_timing=True)
             end_event = torch.cuda.Event(enable_timing=True)
             start_event.record()
@@ -856,7 +875,7 @@ class DFlashProposer(SpecDecodeBaseProposer):
             effective_seq_lens=effective_seq_lens,
             num_rejected_tokens_gpu=num_rejected_tokens_gpu,
         )
-        if envs.VLLM_DFLASH_PROFILE:
+        if self._diagnostics.trace.dflash.value("profile"):
             self._profile_rounds += 1
             self._profile_context_tokens += num_context
             self._profile_query_tokens += num_query_total
@@ -949,10 +968,13 @@ class DFlashProposer(SpecDecodeBaseProposer):
             num_input_tokens=num_input_tokens,
         )
         pad_ms = (time.perf_counter() - profile_t0) * 1000.0 if profile_enabled else 0.0
-        if envs.VLLM_DFLASH_PROFILE:
+        if self._diagnostics.trace.dflash.value("profile"):
             self._profile_padded_query_tokens += num_input_tokens
             rounds = self._profile_rounds
-            if rounds > 0 and rounds % envs.VLLM_DFLASH_PROFILE_LOG_INTERVAL == 0:
+            if (
+                rounds > 0
+                and rounds % self._diagnostics.trace.dflash.value("interval") == 0
+            ):
                 avg_context_tokens = self._profile_context_tokens / rounds
                 avg_query_tokens = self._profile_query_tokens / rounds
                 avg_padded_query_tokens = self._profile_padded_query_tokens / rounds

@@ -3,6 +3,7 @@
 import hashlib
 import importlib
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -179,6 +180,87 @@ def new_mamba_spec(
         page_size_padded=page_size_padded,
         mamba_cache_mode=mamba_cache_mode,
         num_speculative_blocks=num_speculative_blocks,
+    )
+
+
+def test_small_draft_sliding_window_bucket_absorbs_hybrid_padding():
+    kv_cache_specs: dict[str, KVCacheSpec] = {}
+    full_spec = new_kv_cache_spec()
+    mamba_spec = new_mamba_spec(page_size_padded=full_spec.page_size_bytes)
+    sliding_spec = new_sliding_window_spec(sliding_window=2048)
+    kv_cache_specs.update({f"full.{i}": full_spec for i in range(16)})
+    kv_cache_specs.update({f"mamba.{i}": mamba_spec for i in range(48)})
+    kv_cache_specs.update({f"draft.{i}": sliding_spec for i in range(5)})
+
+    groups = kv_cache_utils._get_kv_cache_groups_uniform_page_size(kv_cache_specs)
+
+    assert len(groups) == 9
+    assert [len(group.layer_names) for group in groups] == [8] * 8 + [5]
+
+
+def test_sliding_window_padding_preserves_generic_singleton_grouping():
+    kv_cache_specs: dict[str, KVCacheSpec] = {}
+    full_spec = new_kv_cache_spec()
+    mamba_spec = new_mamba_spec(page_size_padded=full_spec.page_size_bytes)
+    sliding_spec = new_sliding_window_spec(sliding_window=2048)
+    kv_cache_specs.update({f"full.{i}": full_spec for i in range(15)})
+    kv_cache_specs.update({f"mamba.{i}": mamba_spec for i in range(45)})
+    kv_cache_specs.update({"draft.0": sliding_spec})
+
+    groups = kv_cache_utils._get_kv_cache_groups_uniform_page_size(kv_cache_specs)
+
+    assert len(groups) == 13
+    assert [len(group.layer_names) for group in groups] == [5] * 12 + [1]
+
+
+def test_resolve_kv_cache_block_sizes_for_aligned_mamba_group():
+    """Aligned Mamba keeps fine-grained hashes after page-size unification."""
+    kv_cache_config = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["attention"], new_kv_cache_spec(block_size=16)),
+            KVCacheGroupSpec(
+                ["mamba"],
+                new_mamba_spec(block_size=1648, mamba_cache_mode="align"),
+            ),
+        ],
+    )
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            block_size=16,
+            enable_prefix_caching=True,
+            hash_block_size=None,
+        ),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+        ),
+        kv_transfer_config=None,
+    )
+
+    assert kv_cache_utils.resolve_kv_cache_block_sizes(
+        kv_cache_config, vllm_config
+    ) == (1648, 16)
+
+
+@pytest.mark.parametrize(
+    ("layer_counts", "expected_group_size"),
+    [
+        ([1, 12, 12, 12, 36], 12),
+        ([1, 20, 30], 10),
+        ([1, 64, 64], 16),
+        ([1, 5, 7], 1),
+        ([3, 7], 3),
+        ([5, 6], 6),
+    ],
+)
+def test_select_hybrid_kv_cache_group_size(
+    layer_counts: list[int], expected_group_size: int
+):
+    assert (
+        kv_cache_utils._select_hybrid_kv_cache_group_size(layer_counts)
+        == expected_group_size
     )
 
 
@@ -647,6 +729,37 @@ def test_request_block_hasher(hash_fn):
         (kv_cache_utils.NONE_HASH, (0, 1, 2), (("hash1", 0),))
     )
     assert block_hashes[1] == hash_fn((block_hashes[0], (3, 4, 5), (("hash2", 0),)))
+
+
+@pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
+def test_request_block_hasher_incremental_append_with_multiple_mm_features(hash_fn):
+    mm_positions = [
+        PlaceholderRange(offset=4, length=2),
+        PlaceholderRange(offset=6, length=1),
+    ]
+    incremental = make_request(
+        request_id="incremental",
+        prompt_token_ids=list(range(7)),
+        block_size=4,
+        hash_fn=hash_fn,
+        mm_positions=mm_positions,
+        mm_hashes=["A", "B"],
+    )
+    incremental.append_output_token_ids(7)
+    fresh = make_request(
+        request_id="fresh",
+        prompt_token_ids=list(range(8)),
+        block_size=4,
+        hash_fn=hash_fn,
+        mm_positions=mm_positions,
+        mm_hashes=["A", "B"],
+    )
+
+    expected_second_hash = hash_fn(
+        (incremental.block_hashes[0], (4, 5, 6, 7), (("A", 0), ("B", 2)))
+    )
+    assert incremental.block_hashes[1] == expected_second_hash
+    assert incremental.block_hashes == fresh.block_hashes
 
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
@@ -1362,6 +1475,8 @@ def test_get_max_concurrency_for_kv_cache_config():
         enable_chunked_prefill=True,
         max_model_len=model_config.max_model_len,
         is_encoder_decoder=model_config.is_encoder_decoder,
+        # Pin to sync: SWA per-request bounds grow with overlapping batches.
+        async_scheduling=False,
     )
 
     vllm_config = VllmConfig(
@@ -1747,16 +1862,23 @@ def test_get_kv_cache_config_one_worker():
         ],
     )
 
-    # different hidden size that cannot be aligned by using different block size
+    # Non-integral page sizes use physical padding, preserving logical blocks.
     kv_cache_specs_hybrid = {
         "layer_1": new_kv_cache_spec(head_size=64),
         "layer_2": new_sliding_window_spec(head_size=96),
     }
 
-    with pytest.raises(NotImplementedError):
-        get_kv_cache_configs(
-            vllm_config, [kv_cache_specs_hybrid], [mem_per_block_per_layer * 2 * 32]
-        )[0]
+    padded_config = get_kv_cache_configs(
+        vllm_config, [kv_cache_specs_hybrid], [mem_per_block_per_layer * 2 * 32]
+    )[0]
+    assert {
+        group.kv_cache_spec.page_size_bytes for group in padded_config.kv_cache_groups
+    } == {kv_cache_specs_hybrid["layer_2"].page_size_bytes}
+    assert all(
+        group.kv_cache_spec.block_size
+        == kv_cache_specs_hybrid[group.layer_names[0]].block_size
+        for group in padded_config.kv_cache_groups
+    )
 
     # Test num_gpu_blocks_override
     vllm_config.cache_config.num_gpu_blocks_override = 16
@@ -1896,6 +2018,64 @@ def test_get_kv_cache_spec_kind_prefers_specific_attention_subclasses():
         get_kv_cache_spec_kind(sink_full_attention_spec)
         == KVCacheSpecKind.SINK_FULL_ATTENTION
     )
+
+
+def test_deepseek_v4_tuple_width_minimizes_physical_pool_pages():
+    full_spec = MLAAttentionSpec(
+        block_size=256,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.uint8,
+        cache_dtype_str="fp8_ds_mla",
+        compress_ratio=4,
+        alignment=576,
+        model_version="deepseek_v4",
+    )
+    swa_spec = SlidingWindowMLASpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.uint8,
+        sliding_window=128,
+        cache_dtype_str="fp8_ds_mla",
+        alignment=576,
+        model_version="deepseek_v4",
+    )
+    grouped_specs = [
+        UniformTypeKVCacheSpecs(
+            block_size=256,
+            kv_cache_specs={f"full_{i}": full_spec for i in range(21)},
+        ),
+        UniformTypeKVCacheSpecs(
+            block_size=64,
+            kv_cache_specs={f"swa_{i}": swa_spec for i in range(46)},
+        ),
+    ]
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=1_048_576),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+        ),
+        # VllmConfig.max_in_flight_tokens with one concurrent batch; the
+        # sliding-window spec reads it for the recycling-aware admission
+        # bound this PR adds.
+        max_in_flight_tokens=8192,
+    )
+
+    assert (
+        kv_cache_utils._select_deepseek_v4_tuple_width(
+            vllm_config,  # type: ignore[arg-type]
+            grouped_specs,
+        )
+        == 21
+    )
+    groups = kv_cache_utils._get_kv_cache_groups_uniform_groups(
+        vllm_config,  # type: ignore[arg-type]
+        grouped_specs,
+    )
+    assert [len(group.layer_names) for group in groups] == [21, 16, 15, 15]
 
 
 def test_get_kv_cache_spec_kind_unwraps_uniform_type_specs():
@@ -2200,7 +2380,9 @@ def test_auto_fit_max_model_len_with_hybrid():
     _kv_cache_configs = get_kv_cache_configs(
         vllm_config, [kv_cache_specs], [available_memory]
     )
-    assert vllm_config.model_config.max_model_len == 1024
+    # The shared pool also reserves one null block. After the Mamba running
+    # state and speculative blocks, only 63 full-attention blocks remain.
+    assert vllm_config.model_config.max_model_len == 1008
 
 
 def test_auto_fit_max_model_len_not_triggered():
@@ -2362,3 +2544,95 @@ def test_hma_not_disabled_when_kv_events_enabled():
     assert vllm_config.scheduler_config.disable_hybrid_kv_cache_manager is False, (
         "kv_events_config must not force-disable the hybrid KV cache manager."
     )
+
+
+def test_free_kv_cache_block_queue_prepend_n():
+    queue = FreeKVCacheBlockQueue([])
+    blocks = [KVCacheBlock(block_id=i) for i in range(6)]
+
+    queue.prepend_n([])
+    assert queue.num_free_blocks == 0
+    assert queue.fake_free_list_head.next_free_block is queue.fake_free_list_tail
+
+    # Prepend into an empty queue: fake_head->b0->b1->fake_tail
+    queue.prepend_n(blocks[0:2])
+    assert queue.get_all_free_blocks() == blocks[0:2]
+    assert blocks[0].prev_free_block is queue.fake_free_list_head
+    assert blocks[1].next_free_block is queue.fake_free_list_tail
+
+    # Appended blocks go behind, prepended ones in front.
+    queue.append_n(blocks[4:6])
+    queue.prepend_n(blocks[2:4])
+    assert queue.num_free_blocks == 6
+    assert queue.get_all_free_blocks() == [
+        blocks[2],
+        blocks[3],
+        blocks[0],
+        blocks[1],
+        blocks[4],
+        blocks[5],
+    ]
+    assert queue.popleft() is blocks[2]
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+def test_flash_v100_hybrid_draft_pages_preserve_state_capacity(tp):
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    page = 4 * 2**20 // tp
+    full = new_kv_cache_spec(
+        block_size=2048, num_kv_heads=4 // tp, head_size=256, dtype=torch.uint8
+    )
+    mamba = new_mamba_spec(
+        block_size=8192,
+        shapes=((10, 10240 // tp), (48 // tp, 128, 128)),
+        dtypes=(torch.float16, torch.float32),
+        num_speculative_blocks=7,
+        mamba_cache_mode="align",
+        page_size_padded=page,
+    )
+    draft = new_sliding_window_spec(
+        block_size=2048,
+        num_kv_heads=8 // tp,
+        head_size=128,
+        dtype=torch.float16,
+        sliding_window=2048,
+    )
+    specs = {f"full.{i}": full for i in range(16)}
+    specs.update({f"mamba.{i}": mamba for i in range(48)})
+    specs.update({f"draft.{i}": draft for i in range(5)})
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=65536),
+        attention_config=SimpleNamespace(backend=AttentionBackendEnum.FLASH_ATTN_V100),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1, prefill_context_parallel_size=1
+        ),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        cache_config=SimpleNamespace(
+            mamba_cache_mode="align", user_specified_mamba_block_size=True
+        ),
+        max_in_flight_tokens=16384,
+    )
+    compact = kv_cache_utils.unify_kv_cache_spec_page_size(specs, config)
+    assert specs["draft.0"].block_size == 2048  # Don't mutate worker specs.
+    assert compact["draft.0"].block_size == 1024
+    assert compact["draft.0"].dtype == torch.float16
+    assert compact["draft.0"].sliding_window == 2048
+    assert compact["mamba.0"] == mamba
+    assert compact["full.0"] == full
+    assert {s.page_size_bytes for s in compact.values()} == {page}
+    groups = kv_cache_utils.get_kv_cache_groups(config, specs)
+    required = kv_cache_utils._max_memory_usage_bytes_from_groups(config, groups)
+    assert required == 137 * 32 * 2**20 // tp  # 4.28125 GiB / TP.
+
+    # Other backends retain their existing block-size contract.
+    config.attention_config.backend = AttentionBackendEnum.FLASH_ATTN
+    original = kv_cache_utils.unify_kv_cache_spec_page_size(specs, config)
+    assert original["draft.0"] == draft
+    assert original["mamba.0"].page_size_bytes == 2 * page
+
+    config.attention_config.backend = AttentionBackendEnum.FLASH_ATTN_V100
+    config.speculative_config = SimpleNamespace(
+        attention_backend=AttentionBackendEnum.TRITON_ATTN
+    )
+    assert kv_cache_utils.unify_kv_cache_spec_page_size(specs, config) == original

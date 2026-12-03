@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
+from vllm.config.execution_policy import PlePlacementPolicy
 from vllm.config.utils import config
 
 OffloadBackend = Literal["auto", "uva", "prefetch"]
@@ -40,6 +41,9 @@ class UVAOffloadConfig:
         - For parameter name "mlp.experts.w2_weight":
             - "experts" or "experts.w2_weight" will match.
             - "expert" or "w2" will NOT match (must be exact segments).
+        - A tower component name such as "visual" selects that complete
+          multimodal tower, including parameters whose names are relative to
+          the tower module.
     This allows distinguishing parameters like "w2_weight" and "w2_weight_scale".
     """
 
@@ -107,6 +111,9 @@ class PleOffloadConfig:
 @config
 class OffloadConfig:
     """Configuration for model weight offloading to reduce GPU memory usage."""
+
+    ple: PlePlacementPolicy = Field(default_factory=PlePlacementPolicy)
+    """Per-engine execution decisions and initialization provenance."""
 
     offload_backend: OffloadBackend = "auto"
     """The backend for weight offloading. Options:
@@ -179,5 +186,6 @@ class OffloadConfig:
         from vllm.config.utils import get_hash_factors, hash_factors
 
         factors = get_hash_factors(self, ignored_factors=set())
+        factors["ple"] = self.ple.compute_hash()
         hash_str = hash_factors(factors)
         return hash_str

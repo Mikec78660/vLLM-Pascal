@@ -718,6 +718,27 @@ class DeepseekV4Attention(nn.Module):
         rope_parameters["mscale_all_dim"] = 0  # Disable mscale
         rope_parameters["is_deepseek_v4"] = True
         rope_parameters["rope_dim"] = self.rope_head_dim
+        if self.compress_ratio <= 1:
+            # The sliding-window-only layers get base rope_theta above, but the
+            # reference also turns YaRN itself off for them: it passes
+            # original_seq_len=0, and precompute_freqs_cis then skips the
+            # correction range entirely (inference/model.py:481-486, :227).
+            # Swapping only theta leaves the interpolation on, which shifts the
+            # low-frequency pairs by up to ~2 degrees across the 128-token
+            # window. factor=1 makes the interpolation an exact identity
+            # (inv_freq_interpolation == inv_freq_extrapolation) and mscale
+            # collapses to 1.0, so this is plain rope without swapping the
+            # class -- DeepseekV4ScalingRotaryEmbedding still rotates the last
+            # rotary_dim and keeps the cache in fp32, which the fused kernels
+            # require. Copy first: the dict is config.rope_parameters itself
+            # and every later layer reads it back.
+            rope_parameters = dict(rope_parameters)
+            rope_parameters["factor"] = 1
+            # Cache length is original_max_position * factor, so it has to
+            # carry the full position range now that factor is 1.
+            rope_parameters["original_max_position_embeddings"] = (
+                self.max_position_embeddings
+            )
         self.rotary_emb = get_rope(
             self.head_dim,
             max_position=self.max_position_embeddings,
@@ -780,6 +801,10 @@ class DeepseekV4Attention(nn.Module):
             quant_config=quant_config,
             prefix=prefix,
         )
+        if self.indexer is not None:
+            self.indexer.compressor.validity_cache_prefix = (
+                self.mla_attn.swa_cache_layer.prefix
+            )
 
     def forward(
         self,
@@ -1267,6 +1292,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 .sum(dim=1)
             )
 
+    def finalize_sm70_fused_aux_weights(self) -> None:
+        for layer in islice(self.layers, self.start_layer, self.end_layer):
+            if isinstance(layer, DeepseekV4DecoderLayer):
+                layer.attn.mla_attn.prepare_sm70_fused_fp16_aux_weight()
+
 
 def _make_deepseek_v4_weights_mapper(expert_dtype: str) -> WeightsMapper:
     if expert_dtype == "fp4":
@@ -1318,12 +1348,12 @@ class DeepseekV4ForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
 
         if (
             current_platform.is_cuda()
-            and current_platform.is_device_capability((7, 0))
+            and current_platform.is_device_capability_family(70)
             and vllm_config.model_config.dtype != torch.float16
         ):
             raise ValueError(
-                "DeepSeek V4 on SM70 requires --dtype half; V100 has no "
-                "native BF16 tensor-core path."
+                "DeepSeek V4 on SM70/SM75 requires --dtype half; Volta and "
+                "Turing have no native BF16 tensor-core path."
             )
 
         config = vllm_config.model_config.hf_config
@@ -1381,6 +1411,7 @@ class DeepseekV4ForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
         loaded_params = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
         self.model.finalize_mega_moe_weights()
         self.model.finalize_mhc_broadcast_weights()
+        self.model.finalize_sm70_fused_aux_weights()
         return loaded_params
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:

@@ -1,2 +1,3 @@
-# Pascal port: minimal _sm70 package (the full SM70 runtime is SM70-only).
-__all__ = ["policy"]
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Native SM70 bindings; use vllm._sm70_ops for the compatibility API."""

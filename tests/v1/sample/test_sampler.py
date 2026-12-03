@@ -25,6 +25,31 @@ DEVICES = [
 MAX_NUM_PROMPT_TOKENS = 64
 
 
+def test_sm70_compact_topk20_metadata_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The standalone layer execution policy reads its switch from the environment.
+    monkeypatch.setenv("VLLM_SM70_COMPACT_TOPK20_SAMPLER", "1")
+    metadata = _create_default_sampling_metadata(
+        num_output_tokens=0,
+        batch_size=1,
+        vocab_size=VOCAB_SIZE,
+        device=torch.device("cpu"),
+    )
+    metadata.all_greedy = False
+    metadata.all_random = True
+    metadata.max_num_logprobs = None
+    metadata.top_k_cpu = (20,)
+    metadata.top_p_cpu = (0.95,)
+    metadata.temperature_cpu = (1.0,)
+
+    assert Sampler._sm70_compact_topk20_metadata_supported(metadata, "raw_logprobs")
+    metadata.top_k_cpu = (19,)
+    assert not Sampler._sm70_compact_topk20_metadata_supported(metadata, "raw_logprobs")
+    metadata.top_k_cpu = (20,)
+    assert not Sampler._sm70_compact_topk20_metadata_supported(
+        metadata, "processed_logits"
+    )
+
+
 def _create_fake_logits(batch_size: int, vocab_size: int) -> torch.Tensor:
     fake_logits = torch.full((batch_size, vocab_size), 1e-2, dtype=torch.float)
     return fake_logits

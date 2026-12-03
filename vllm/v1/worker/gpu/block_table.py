@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Iterable
 
+import numpy as np
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -21,6 +22,8 @@ class BlockTables:
         cp_size: int = 1,
         cp_rank: int = 0,
         cp_interleave: int = 1,
+        slot_mapping_enabled: list[bool] | None = None,
+        dcp_sharded: list[bool] | None = None,
     ):
         self.block_sizes = block_sizes
         self.kernel_block_sizes = kernel_block_sizes
@@ -34,6 +37,14 @@ class BlockTables:
 
         self.num_kv_cache_groups = len(self.block_sizes)
         assert len(max_num_blocks_per_group) == self.num_kv_cache_groups
+        if slot_mapping_enabled is None:
+            slot_mapping_enabled = [True] * self.num_kv_cache_groups
+        assert len(slot_mapping_enabled) == self.num_kv_cache_groups
+        self._slot_mapping_enabled = slot_mapping_enabled
+        if dcp_sharded is None:
+            dcp_sharded = [True] * self.num_kv_cache_groups
+        assert len(dcp_sharded) == self.num_kv_cache_groups
+        self._dcp_sharded = dcp_sharded
 
         self.blocks_per_kv_block = [
             bs // kbs for bs, kbs in zip(block_sizes, kernel_block_sizes)
@@ -41,12 +52,16 @@ class BlockTables:
 
         # num_kv_cache_groups x [max_num_reqs, max_num_blocks]
         self.block_tables: list[StagedWriteTensor] = []
+        self.cpu_block_tables: list[np.ndarray] = []
         for i in range(self.num_kv_cache_groups):
             max_num_blocks = max_num_blocks_per_group[i] * self.blocks_per_kv_block[i]
             block_table = StagedWriteTensor(
                 (self.max_num_reqs, max_num_blocks), dtype=torch.int32, device=device
             )
             self.block_tables.append(block_table)
+            self.cpu_block_tables.append(
+                np.zeros((self.max_num_reqs, max_num_blocks), dtype=np.int32)
+            )
 
         self.num_blocks = UvaBackedTensor(
             (self.num_kv_cache_groups, self.max_num_reqs),
@@ -57,6 +72,9 @@ class BlockTables:
         # num_kv_cache_groups x [max_num_reqs, max_num_blocks]
         self.input_block_tables: list[torch.Tensor] = [
             torch.zeros_like(b.gpu) for b in self.block_tables
+        ]
+        self.input_block_tables_cpu: list[np.ndarray] = [
+            np.zeros_like(t) for t in self.cpu_block_tables
         ]
 
         self.slot_mappings = torch.zeros(
@@ -91,6 +109,12 @@ class BlockTables:
         self.block_sizes_tensor = torch.tensor(
             self.kernel_block_sizes, dtype=torch.int32, device=self.device
         )
+        self.slot_mapping_enabled = torch.tensor(
+            self._slot_mapping_enabled, dtype=torch.bool, device=self.device
+        )
+        self.dcp_sharded = torch.tensor(
+            self._dcp_sharded, dtype=torch.bool, device=self.device
+        )
         self.input_block_table_ptrs = self._make_ptr_tensor(self.input_block_tables)
 
     def append_block_ids(
@@ -100,13 +124,39 @@ class BlockTables:
         overwrite: bool,
     ) -> None:
         for i in range(self.num_kv_cache_groups):
-            start = self.num_blocks.np[i, req_index] if not overwrite else 0
+            start = int(self.num_blocks.np[i, req_index]) if not overwrite else 0
             block_ids = new_block_ids[i]
             bpk = self.blocks_per_kv_block[i]
             if bpk > 1:
                 block_ids = [b * bpk + k for b in block_ids for k in range(bpk)]
             self.block_tables[i].stage_write(req_index, start, block_ids)
-            self.num_blocks.np[i, req_index] = start + len(block_ids)
+            end = start + len(block_ids)
+            if block_ids:
+                self.cpu_block_tables[i][req_index, start:end] = block_ids
+            self.num_blocks.np[i, req_index] = end
+
+    def gather_block_tables_cpu(
+        self,
+        idx_mapping_np: np.ndarray,
+        num_reqs_padded: int,
+    ) -> tuple[np.ndarray, ...]:
+        num_reqs = int(idx_mapping_np.shape[0])
+        out_list: list[np.ndarray] = []
+        for i in range(self.num_kv_cache_groups):
+            src = self.cpu_block_tables[i]
+            dst = self.input_block_tables_cpu[i]
+            nb_row = self.num_blocks.np[i]
+            for b_idx in range(num_reqs):
+                r_idx = int(idx_mapping_np[b_idx])
+                nb = int(nb_row[r_idx])
+                if nb > 0:
+                    dst[b_idx, :nb] = src[r_idx, :nb]
+                if nb < dst.shape[1]:
+                    dst[b_idx, nb:] = 0
+            if num_reqs_padded > num_reqs:
+                dst[num_reqs:num_reqs_padded] = 0
+            out_list.append(dst[:num_reqs_padded])
+        return tuple(out_list)
 
     def apply_staged_writes(self) -> None:
         # TODO(woosuk): This can be inefficient since it launches one kernel per
@@ -158,6 +208,8 @@ class BlockTables:
             self.block_table_ptrs,
             self.block_table_strides,
             self.block_sizes_tensor,
+            self.slot_mapping_enabled,
+            self.dcp_sharded,
             self.slot_mappings,
             self.slot_mappings.stride(0),
             self.cp_rank,
@@ -229,6 +281,8 @@ def _compute_slot_mappings_kernel(
     block_table_ptrs,  # [num_kv_cache_groups]
     block_table_strides,  # [num_kv_cache_groups]
     block_sizes,  # [num_kv_cache_groups]
+    slot_mapping_enabled,  # [num_kv_cache_groups]
+    dcp_sharded,  # [num_kv_cache_groups]
     slot_mappings_ptr,  # [num_kv_cache_groups, max_num_tokens]
     slot_mappings_stride,
     cp_rank,
@@ -256,6 +310,9 @@ def _compute_slot_mappings_kernel(
     block_table_ptr = _load_ptr(block_table_ptrs + group_id, tl.int32)
     block_table_stride = tl.load(block_table_strides + group_id)
     block_size = tl.load(block_sizes + group_id)
+    mapping_enabled = tl.load(slot_mapping_enabled + group_id)
+    is_sharded = tl.load(dcp_sharded + group_id)
+    group_cp_size = tl.where(is_sharded, CP_SIZE, 1)
 
     req_state_idx = tl.load(idx_mapping + batch_idx)
     start_idx = tl.load(query_start_loc + batch_idx)
@@ -264,8 +321,10 @@ def _compute_slot_mappings_kernel(
         offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
         positions = tl.load(pos + offset, mask=offset < end_idx, other=0)
 
-        block_indices = positions // (block_size * CP_SIZE)
-        block_offsets = positions % (block_size * CP_SIZE)
+        block_indices = tl.where(
+            mapping_enabled, positions // (block_size * group_cp_size), 0
+        )
+        block_offsets = positions % (block_size * group_cp_size)
         block_numbers = tl.load(
             block_table_ptr + req_state_idx * block_table_stride + block_indices
         )
@@ -279,9 +338,12 @@ def _compute_slot_mappings_kernel(
             rounds = block_offsets // (CP_INTERLEAVE * CP_SIZE)
             remainder = block_offsets % CP_INTERLEAVE
             local_offsets = rounds * CP_INTERLEAVE + remainder
-            slot_ids = block_numbers * block_size + local_offsets
-            slot_ids = tl.where(is_local, slot_ids, PAD_ID)
+            slot_ids = block_numbers * block_size + tl.where(
+                is_sharded, local_offsets, block_offsets
+            )
+            slot_ids = tl.where(is_sharded & ~is_local, PAD_ID, slot_ids)
 
+        slot_ids = tl.where(mapping_enabled, slot_ids, PAD_ID)
         tl.store(slot_mapping_ptr + offset, slot_ids, mask=offset < end_idx)
 
 

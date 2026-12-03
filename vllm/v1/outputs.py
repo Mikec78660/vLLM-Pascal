@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from abc import ABC, abstractmethod
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple, TypeAlias
 
@@ -232,6 +232,16 @@ class ECConnectorOutput:
     finished_recving: set[str] | None = None
 
 
+@dataclass
+class MixedPrefillTiming:
+    prefill_tokens: int
+    decode_tokens: int
+    budget_tokens: int
+    elapsed_ms: float
+    # The step replayed a CUDA graph instead of running eagerly.
+    cuda_graph: bool = False
+
+
 # ModelRunnerOutput is serialized and sent to the scheduler process.
 # This is expensive for torch.Tensor so prefer to use list instead.
 @dataclass
@@ -283,6 +293,21 @@ class ModelRunnerOutput:
     # its slot buffer via ``slot_buffer[slot_mapping] = routing_data``.
     # ``None`` when ``enable_return_routed_experts`` is off.
     routed_experts: RoutedExpertsLists | None = None
+
+    # Synchronous PP drafts belong to this output, never a worker's latest slot.
+    # None is used for empty, non-speculative and asynchronous outputs.
+    draft_token_ids: "DraftTokenIds | None" = None
+
+    def set_draft_token_ids(self, drafts: "DraftTokenIds | None") -> None:
+        if drafts is None:
+            raise RuntimeError(
+                "PP synchronous speculative decoding: missing step drafts"
+            )
+        # CPU proposals and tree payloads can outlive the next worker step.
+        self.draft_token_ids = deepcopy(drafts)
+
+    # Completed GPU timing only; CUDA events never cross process boundaries.
+    mixed_prefill_timing: MixedPrefillTiming | None = None
 
     @staticmethod
     def with_kv_conn_output_only(

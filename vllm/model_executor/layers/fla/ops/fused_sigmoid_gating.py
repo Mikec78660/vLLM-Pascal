@@ -7,80 +7,79 @@
 # the following copyright notice:
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
-import os
-
 import torch
 
+from vllm.config.gdn_schedule import resolve_schedule
 from vllm.triton_utils import tl, triton
 
-
-def _parse_positive_int_env(name: str) -> int | None:
-    value = os.getenv(name)
-    if value is None:
-        return None
-    try:
-        parsed = int(value)
-    except ValueError:
-        return None
-    return parsed if parsed > 0 else None
+from .op import exp
 
 
-_SM70_FUSED_SIGMOID_SCHEDULE = (
-    os.getenv("VLLM_SM70_FUSED_SIGMOID_GATING_SCHED", "1") == "1"
-)
-_SM70_FUSED_SIGMOID_BV_OVERRIDE = _parse_positive_int_env(
-    "VLLM_SM70_FUSED_SIGMOID_GATING_BV"
-)
-_SM70_FUSED_SIGMOID_WARPS_OVERRIDE = _parse_positive_int_env(
-    "VLLM_SM70_FUSED_SIGMOID_GATING_WARPS"
-)
-_SM70_FUSED_SIGMOID_STAGES_OVERRIDE = _parse_positive_int_env(
-    "VLLM_SM70_FUSED_SIGMOID_GATING_STAGES"
-)
-_SM70_FUSED_SIGMOID_HAS_LEGACY_OVERRIDE = any(
-    os.getenv(name) not in (None, "")
-    for name in (
-        "VLLM_SM70_FUSED_SIGMOID_GATING_BV",
-        "VLLM_SM70_FUSED_SIGMOID_GATING_WARPS",
-        "VLLM_SM70_FUSED_SIGMOID_GATING_STAGES",
-    )
-)
-
-
-def _use_sm70_fused_sigmoid_schedule(device: torch.device) -> bool:
+def _use_sm70_fused_sigmoid_schedule(device: torch.device, schedule=None) -> bool:
+    schedule = resolve_schedule(schedule)
     from .fused_recurrent import _is_sm70_device
 
     return _is_sm70_device(device) and (
-        _SM70_FUSED_SIGMOID_SCHEDULE or _SM70_FUSED_SIGMOID_HAS_LEGACY_OVERRIDE
+        schedule.sigmoid_enabled or schedule.sigmoid_override
     )
 
 
 def _select_fused_sigmoid_schedule(
-    V: int,
-    N: int,
-    HV: int,
-    device: torch.device,
+    V: int, N: int, HV: int, device: torch.device, schedule=None
 ) -> tuple[int, int, int]:
+    schedule = resolve_schedule(schedule)
     del N, HV, device
 
     from .fused_recurrent import _round_num_warps
 
     v_pow2 = triton.next_power_of_2(V)
-    if _SM70_FUSED_SIGMOID_BV_OVERRIDE is not None:
-        BV = min(v_pow2, triton.next_power_of_2(_SM70_FUSED_SIGMOID_BV_OVERRIDE))
+    if schedule.sigmoid_bv is not None:
+        BV = min(
+            v_pow2,
+            triton.next_power_of_2(schedule.sigmoid_bv),
+        )
     else:
         BV = min(v_pow2, 32)
     num_warps = (
-        _round_num_warps(_SM70_FUSED_SIGMOID_WARPS_OVERRIDE)
-        if _SM70_FUSED_SIGMOID_WARPS_OVERRIDE is not None
+        _round_num_warps(schedule.sigmoid_warps)
+        if schedule.sigmoid_warps is not None
         else 4
     )
-    num_stages = (
-        _SM70_FUSED_SIGMOID_STAGES_OVERRIDE
-        if _SM70_FUSED_SIGMOID_STAGES_OVERRIDE is not None
-        else 3
-    )
+    num_stages = schedule.sigmoid_stages if schedule.sigmoid_stages is not None else 3
     return BV, num_warps, num_stages
+
+
+def _select_fused_sigmoid_launch(
+    V: int,
+    N: int,
+    HV: int,
+    T: int,
+    device: torch.device,
+    *,
+    match_recurrent_schedule: bool,
+    schedule=None,
+) -> tuple[int, int, int]:
+    schedule = resolve_schedule(schedule)
+    if not _use_sm70_fused_sigmoid_schedule(device, schedule=schedule):
+        return min(triton.next_power_of_2(V), 32), 4, 3
+    if not match_recurrent_schedule:
+        return _select_fused_sigmoid_schedule(V, N, HV, device, schedule=schedule)
+
+    # The unfused verifier uses this launch geometry. Keeping it for the first
+    # fused rollout removes schedule-induced reduction-order changes from the
+    # correctness comparison; schedule tuning is a separate performance gate.
+    from .fused_recurrent import (
+        _select_sm70_bv,
+        _select_sm70_num_stages,
+        _select_sm70_num_warps,
+    )
+
+    BV = _select_sm70_bv(V, N, HV, device, schedule=schedule)
+    return (
+        BV,
+        _select_sm70_num_warps(BV, N, HV, schedule=schedule),
+        _select_sm70_num_stages(T, schedule=schedule),
+    )
 
 
 @triton.heuristics(
@@ -140,6 +139,10 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     IS_DDTREE: tl.constexpr,
     IS_KDA: tl.constexpr,
     MIXED_QKV: tl.constexpr,
+    PRECOMPUTED_GATING: tl.constexpr,
+    QUANTIZE_BETA: tl.constexpr,
+    QUANTIZE_STATE_EACH_STEP: tl.constexpr,
+    MATCH_RECURRENT_NUMERICS: tl.constexpr,
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
@@ -237,25 +240,58 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
         b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
         b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
-        b_b = tl.load(p_b).to(tl.float32)
+        if PRECOMPUTED_GATING:
+            b_g = (
+                tl.load(p_a, mask=mask_k, other=0).to(tl.float32)
+                if IS_KDA
+                else tl.load(p_a).to(tl.float32)
+            )
+            b_beta = tl.load(p_b).to(tl.float32)
+        else:
+            b_b = tl.load(p_b).to(tl.float32)
 
-        # If the model is loaded in fp16, without the .float() here, A might be -inf
-        x = tl.load(p_a).to(tl.float32) + tl.load(p_dt_bias).to(tl.float32)
-        softplus_x = tl.where(
-            beta * x <= threshold, (1 / beta) * tl.log(1 + tl.exp(beta * x)), x
-        )
-        b_g = -tl.exp(tl.load(p_A_log).to(tl.float32)) * softplus_x
+            # If the model is loaded in fp16, without the .float() here, A
+            # might be -inf.
+            a_val = (
+                tl.load(p_a, mask=mask_k, other=0).to(tl.float32)
+                if IS_KDA
+                else tl.load(p_a).to(tl.float32)
+            )
+            dt_val = (
+                tl.load(p_dt_bias, mask=mask_k, other=0).to(tl.float32)
+                if IS_KDA
+                else tl.load(p_dt_bias).to(tl.float32)
+            )
+            x = a_val + dt_val
+            softplus_x = tl.where(
+                beta * x <= threshold, (1 / beta) * tl.log(1 + tl.exp(beta * x)), x
+            )
+            b_g = -tl.exp(tl.load(p_A_log).to(tl.float32)) * softplus_x
 
-        # compute beta_output = sigmoid(b)
-        b_beta = tl.sigmoid(b_b.to(tl.float32))
+            # compute beta_output = sigmoid(b)
+            b_beta = tl.sigmoid(b_b.to(tl.float32))
+            if QUANTIZE_BETA:
+                # The split GDN verifier materializes beta in b.dtype before
+                # the recurrent kernel consumes it. Preserve that boundary.
+                b_beta = b_beta.to(p_b.dtype.element_ty).to(tl.float32)
 
         if USE_QK_L2NORM_IN_KERNEL:
-            b_q = b_q * (tl.rsqrt(tl.sum(b_q * b_q) + 1e-6))
-            b_k = b_k * (tl.rsqrt(tl.sum(b_k * b_k) + 1e-6))
+            if MATCH_RECURRENT_NUMERICS:
+                # Preserve the split recurrent verifier's operation order.
+                # Multiplication by rsqrt is mathematically equivalent but can
+                # move a probabilistic rejection decision by one FP16 ULP.
+                b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6)
+                b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
+            else:
+                b_q = b_q * (tl.rsqrt(tl.sum(b_q * b_q) + 1e-6))
+                b_k = b_k * (tl.rsqrt(tl.sum(b_k * b_k) + 1e-6))
         b_q = b_q * scale
         # [BV, BK]
         if not IS_KDA:
-            b_h *= tl.exp(b_g)
+            if MATCH_RECURRENT_NUMERICS:
+                b_h *= exp(b_g)
+            else:
+                b_h *= tl.exp(b_g)
         else:
             b_h *= tl.exp(b_g[None, :])
         # [BV]
@@ -277,10 +313,17 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                 p_ht = ht + final_state_idx * stride_final_state_token
                 p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
                 tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+                if QUANTIZE_STATE_EACH_STEP:
+                    # Target verification handles several linear tokens in one
+                    # invocation. Reloading the just-persisted state reproduces
+                    # the low-precision store/load boundary of repeated decode.
+                    b_h = tl.load(p_ht, mask=mask_h, other=0).to(tl.float32)
         else:
             p_ht = ht + (bos + i_t) * stride_final_state_token
             p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
             tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+            if QUANTIZE_STATE_EACH_STEP:
+                b_h = tl.load(p_ht, mask=mask_h, other=0).to(tl.float32)
 
         if MIXED_QKV:
             p_q += QKV_STRIDE
@@ -292,7 +335,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
             p_v += HV * V
         p_o += HV * V
         p_b += HV
-        p_a += HV
+        p_a += HV * K if IS_KDA else HV
 
 
 def fused_sigmoid_gating_delta_rule_update(
@@ -314,19 +357,21 @@ def fused_sigmoid_gating_delta_rule_update(
     ddtree_parent_ids: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = False,
     is_kda: bool = False,
+    schedule=None,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
     This function uses a single fused kernel that combines both sigmoid gating
     computation and the recurrent delta rule update for better performance.
     """
+    schedule = resolve_schedule(schedule)
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BK = triton.next_power_of_2(K)
-    sm70_schedule = _use_sm70_fused_sigmoid_schedule(q.device)
+    sm70_schedule = _use_sm70_fused_sigmoid_schedule(q.device, schedule=schedule)
     BV, num_warps, num_stages = (
-        _select_fused_sigmoid_schedule(V, N, HV, q.device)
+        _select_fused_sigmoid_schedule(V, N, HV, q.device, schedule=schedule)
         if sm70_schedule
         else (min(triton.next_power_of_2(V), 32), 4, 3)
     )
@@ -410,6 +455,10 @@ def fused_sigmoid_gating_delta_rule_update(
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         IS_KDA=is_kda,
         MIXED_QKV=False,
+        PRECOMPUTED_GATING=False,
+        QUANTIZE_BETA=False,
+        QUANTIZE_STATE_EACH_STEP=False,
+        MATCH_RECURRENT_NUMERICS=False,
         num_warps=num_warps,
         num_stages=num_stages,
     )
@@ -437,11 +486,14 @@ def fused_sigmoid_gating_delta_rule_update_mixed_qkv(
     num_accepted_tokens: torch.Tensor | None = None,
     ddtree_parent_ids: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = False,
+    out: torch.Tensor | None = None,
+    schedule=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused update that reads q/k/v directly from a packed mixed-qkv row."""
+    schedule = resolve_schedule(schedule)
     if mixed_qkv.ndim != 2:
         raise ValueError("mixed_qkv must have shape [T, qkv_hidden].")
-    if not mixed_qkv.is_contiguous():
+    if mixed_qkv.stride(1) != 1:
         mixed_qkv = mixed_qkv.contiguous()
 
     T = mixed_qkv.shape[0]
@@ -453,17 +505,20 @@ def fused_sigmoid_gating_delta_rule_update_mixed_qkv(
     q_size = H * K
     k_size = H * K
     v_size = HV * V
-    qkv_stride = q_size + k_size + v_size
-    if mixed_qkv.shape[1] != qkv_stride:
+    qkv_width = q_size + k_size + v_size
+    qkv_stride = mixed_qkv.stride(0)
+    if mixed_qkv.shape[1] != qkv_width:
         raise ValueError(
-            f"mixed_qkv width {mixed_qkv.shape[1]} != expected {qkv_stride}."
+            f"mixed_qkv width {mixed_qkv.shape[1]} != expected {qkv_width}."
         )
 
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BK = triton.next_power_of_2(K)
-    sm70_schedule = _use_sm70_fused_sigmoid_schedule(mixed_qkv.device)
+    sm70_schedule = _use_sm70_fused_sigmoid_schedule(
+        mixed_qkv.device, schedule=schedule
+    )
     BV, num_warps, num_stages = (
-        _select_fused_sigmoid_schedule(V, N, HV, mixed_qkv.device)
+        _select_fused_sigmoid_schedule(V, N, HV, mixed_qkv.device, schedule=schedule)
         if sm70_schedule
         else (min(triton.next_power_of_2(V), 32), 4, 3)
     )
@@ -474,7 +529,17 @@ def fused_sigmoid_gating_delta_rule_update_mixed_qkv(
     else:
         assert scale > 0, "scale must be positive"
 
-    o = mixed_qkv.new_empty(NK, B, T, HV, V)
+    if out is None:
+        o = mixed_qkv.new_empty(NK, B, T, HV, V)
+    else:
+        if (
+            out.shape != (B, T, HV, V)
+            or not out.is_contiguous()
+            or out.dtype != mixed_qkv.dtype
+            or out.device != mixed_qkv.device
+        ):
+            raise ValueError("out must be a contiguous matching [B, T, HV, V] buffer")
+        o = out.unsqueeze(0)
     if inplace_final_state:
         final_state = initial_state
     else:
@@ -541,6 +606,10 @@ def fused_sigmoid_gating_delta_rule_update_mixed_qkv(
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         IS_KDA=False,
         MIXED_QKV=True,
+        PRECOMPUTED_GATING=False,
+        QUANTIZE_BETA=False,
+        QUANTIZE_STATE_EACH_STEP=False,
+        MATCH_RECURRENT_NUMERICS=False,
         num_warps=num_warps,
         num_stages=num_stages,
     )
@@ -564,17 +633,39 @@ def fused_sigmoid_gating_delta_rule_update_mixed_qkv_out(
     initial_state: torch.Tensor | None = None,
     cu_seqlens: torch.Tensor | None = None,
     ssm_state_indices: torch.Tensor | None = None,
+    num_accepted_tokens: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = False,
+    quantize_beta: bool = False,
+    quantize_state_each_step: bool = False,
+    match_recurrent_schedule: bool = False,
+    match_recurrent_numerics: bool = False,
+    precomputed_g: torch.Tensor | None = None,
+    precomputed_beta: torch.Tensor | None = None,
+    sm70_tp2_q8_bv2: bool = False,
+    schedule=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Mixed-QKV fused update that writes into a caller-provided decode output."""
+    """Mixed-QKV update that writes into a caller-provided output buffer.
+
+    ``precomputed_g`` and ``precomputed_beta`` retain the split verifier's
+    exact gating materialization while still removing the packed-QKV rearrange.
+    Omitting both computes gating inside the recurrent kernel.
+    Row-strided QKV views with contiguous features are consumed without a copy.
+    """
+    schedule = resolve_schedule(schedule)
     if mixed_qkv.ndim != 2:
         raise ValueError("mixed_qkv must have shape [T, qkv_hidden].")
-    if not mixed_qkv.is_contiguous():
+    # Qwen's QKV view shares rows with Z/b/a; convolution preserves that
+    # row stride. The native mixed-QKV loader already accepts QKV_STRIDE.
+    if mixed_qkv.stride(1) != 1:
         mixed_qkv = mixed_qkv.contiguous()
     if cu_seqlens is None:
         raise ValueError("cu_seqlens is required for mixed_qkv_out.")
     if ssm_state_indices is None:
         raise ValueError("ssm_state_indices is required for mixed_qkv_out.")
+    if (precomputed_g is None) != (precomputed_beta is None):
+        raise ValueError(
+            "precomputed_g and precomputed_beta must be provided together."
+        )
 
     T = mixed_qkv.shape[0]
     N = cu_seqlens.numel() - 1
@@ -585,17 +676,40 @@ def fused_sigmoid_gating_delta_rule_update_mixed_qkv_out(
     q_size = H * K
     k_size = H * K
     v_size = HV * V
-    qkv_stride = q_size + k_size + v_size
-    if mixed_qkv.shape[1] != qkv_stride:
+    qkv_width = q_size + k_size + v_size
+    if mixed_qkv.shape[1] != qkv_width:
         raise ValueError(
-            f"mixed_qkv width {mixed_qkv.shape[1]} != expected {qkv_stride}."
+            f"mixed_qkv width {mixed_qkv.shape[1]} != expected {qkv_width}."
         )
+    qkv_stride = mixed_qkv.stride(0)
     if out.shape != (T, 1, HV, V):
         raise ValueError(f"out must have shape {(T, 1, HV, V)}, got {out.shape}.")
     if scale is None:
         scale = K**-0.5
     else:
         assert scale > 0, "scale must be positive"
+
+    use_precomputed_gating = precomputed_g is not None
+    if use_precomputed_gating:
+        assert precomputed_g is not None
+        assert precomputed_beta is not None
+        if precomputed_g.numel() != T * HV:
+            raise ValueError(
+                f"precomputed_g must contain {T * HV} values, "
+                f"got {precomputed_g.numel()}."
+            )
+        if precomputed_beta.numel() != T * HV:
+            raise ValueError(
+                f"precomputed_beta must contain {T * HV} values, "
+                f"got {precomputed_beta.numel()}."
+            )
+        if quantize_beta:
+            raise ValueError("precomputed_beta is already materialized in its dtype.")
+        kernel_a = precomputed_g.contiguous().view(T, HV)
+        kernel_b = precomputed_beta.contiguous().view(T, HV)
+    else:
+        kernel_a = a.contiguous()
+        kernel_b = b.contiguous()
 
     assert initial_state is not None
     final_state = initial_state
@@ -608,18 +722,92 @@ def fused_sigmoid_gating_delta_rule_update_mixed_qkv_out(
         stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
 
     BK = triton.next_power_of_2(K)
-    BV, num_warps, num_stages = (
-        _select_fused_sigmoid_schedule(V, N, HV, mixed_qkv.device)
-        if _use_sm70_fused_sigmoid_schedule(mixed_qkv.device)
-        else (min(triton.next_power_of_2(V), 32), 4, 3)
+    BV, num_warps, num_stages = _select_fused_sigmoid_launch(
+        V,
+        N,
+        HV,
+        T,
+        mixed_qkv.device,
+        match_recurrent_schedule=match_recurrent_schedule,
+        schedule=schedule,
     )
+    if (
+        sm70_tp2_q8_bv2
+        and (N, T, H, HV, K, V) == (1, 8, 8, 24, 128, 128)
+        and (BV, num_warps) == (16, 1)
+        and match_recurrent_schedule
+        and match_recurrent_numerics
+        and use_precomputed_gating
+        and kernel_a.dtype == kernel_b.dtype == torch.float32
+        and initial_state.dtype == torch.float32
+        and mixed_qkv.dtype == out.dtype == torch.float16
+        and num_accepted_tokens is not None
+        and use_qk_l2norm_in_kernel
+        and not quantize_state_each_step
+        and _use_sm70_fused_sigmoid_schedule(mixed_qkv.device, schedule=schedule)
+    ):
+        # Same K128 reduction, one warp, gating and recurrent arithmetic.
+        # Split the independent V columns across more CTAs for this q8 case.
+        BV = 2
+    if (
+        N == 1
+        and 1 <= T <= 8
+        and (H, HV, K, V) == (4, 12, 128, 128)
+        and (BV, num_warps) == (8, 1)
+        and match_recurrent_schedule
+        and match_recurrent_numerics
+        and use_precomputed_gating
+        and kernel_a.dtype == kernel_b.dtype == torch.float32
+        and initial_state.dtype == torch.float32
+        and mixed_qkv.dtype == out.dtype == torch.float16
+        and num_accepted_tokens is not None
+        and use_qk_l2norm_in_kernel
+        and not quantize_state_each_step
+        and _use_sm70_fused_sigmoid_schedule(mixed_qkv.device, schedule=schedule)
+        and not schedule.recurrent_override
+    ):
+        # Independent V tiles share the unchanged K128 reduction. Smaller
+        # one-warp tiles shorten the single-request verifier's register
+        # dependency chains; output and every snapshot stay bitwise
+        # identical. Batched requests retain their qualified geometry.
+        BV = 2
+    if (
+        2 <= N <= 32
+        and T % N == 0
+        and 1 <= T // N <= 8
+        and (H, HV, K, V) == (4, 12, 128, 128)
+        and (BV, num_warps) == ((16, 1) if N < 4 else (32, 1))
+        and match_recurrent_schedule
+        and match_recurrent_numerics
+        and use_precomputed_gating
+        and kernel_a.dtype == kernel_b.dtype == torch.float32
+        and initial_state.dtype == torch.float32
+        and mixed_qkv.dtype == out.dtype == torch.float16
+        and num_accepted_tokens is not None
+        and use_qk_l2norm_in_kernel
+        and not quantize_state_each_step
+        and _use_sm70_fused_sigmoid_schedule(mixed_qkv.device, schedule=schedule)
+        and not schedule.recurrent_override
+    ):
+        # The verifier writes one FP32 state snapshot per speculative row.
+        # BV32 overfills each one-warp tile as batch grows. Admit the
+        # operator family, including non-power-of-two batches such as N6,
+        # rather than selected service concurrency counts. Larger batches
+        # retain BV32, where the extra CTAs no longer help. BV8 keeps the
+        # same K reduction and recurrence while exposing more independent
+        # V tiles; output and every stored state remain bitwise identical.
+        BV = 4 if N < 4 else 8
+        if T // N <= 5:
+            # Shorter recurrences reach their best occupancy at smaller
+            # tiles for batches of up to five requests.
+            BV = 2 if N <= 3 else 4 if N <= 5 else 8
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
 
     fused_sigmoid_gating_delta_rule_update_kernel[(NK, NV, N * HV)](
         A_log=A_log,
-        a=a.contiguous(),
-        b=b.contiguous(),
+        a=kernel_a,
+        b=kernel_b,
         dt_bias=dt_bias,
         beta=beta,
         threshold=threshold,
@@ -632,7 +820,7 @@ def fused_sigmoid_gating_delta_rule_update_mixed_qkv_out(
         ht=final_state,
         cu_seqlens=cu_seqlens,
         ssm_state_indices=ssm_state_indices,
-        num_accepted_tokens=None,
+        num_accepted_tokens=num_accepted_tokens,
         ddtree_parent_ids=None,
         scale=scale,
         N=N,
@@ -658,6 +846,10 @@ def fused_sigmoid_gating_delta_rule_update_mixed_qkv_out(
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         IS_KDA=False,
         MIXED_QKV=True,
+        PRECOMPUTED_GATING=use_precomputed_gating,
+        QUANTIZE_BETA=quantize_beta,
+        QUANTIZE_STATE_EACH_STEP=quantize_state_each_step,
+        MATCH_RECURRENT_NUMERICS=match_recurrent_numerics,
         num_warps=num_warps,
         num_stages=num_stages,
     )

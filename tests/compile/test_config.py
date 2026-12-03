@@ -21,7 +21,7 @@ from vllm.config import (
 )
 from vllm.config.compilation import CompilationMode, PassConfig
 from vllm.engine.arg_utils import EngineArgs
-from vllm.platforms import current_platform
+from vllm.platforms import current_platform, runtime_defaults
 from vllm.utils.torch_utils import (
     _is_torch_equal_or_newer,
     is_torch_equal,
@@ -433,9 +433,17 @@ def test_cudagraph_sizes_post_init(
     if expected_max_size == ValidationError:
         ctx = pytest.raises(expected_max_size)
 
+    # These cases pin the generic sizing. On Volta and Turing the SM70 runtime
+    # defaults replace it with decode shapes (tests/config/
+    # test_sm70_compilation_policy.py), so keep them out of this test.
     with (
         ctx,
         patch.object(current_platform, "device_count", return_value=tp_size),
+        patch.object(
+            runtime_defaults,
+            "_any_participating_device_is_capability",
+            return_value=False,
+        ),
     ):
         kwargs = {}
         if cudagraph_capture_sizes is not None:
@@ -466,6 +474,58 @@ def test_cudagraph_sizes_post_init(
             vllm_config.compilation_config.max_cudagraph_capture_size
             == expected_max_size
         )
+
+
+def test_sm70_full_and_piecewise_compile_range_includes_decode_token(monkeypatch):
+    monkeypatch.setenv("VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH", "1")
+    monkeypatch.setenv("VLLM_SM70_FLASH_V100_0DOT3_DECODE_ONLY_CAPTURE", "0")
+
+    vllm_config = VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=1,
+            max_num_batched_tokens=512,
+            max_model_len=2048,
+            is_encoder_decoder=False,
+        ),
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE,
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        ),
+    )
+    vllm_config._set_compile_ranges()
+
+    assert vllm_config.scheduler_config.max_num_batched_tokens == 512
+    assert vllm_config.compilation_config.compile_ranges_endpoints == [513]
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability((7, 0)),
+    reason="SM70 Flash-V100 graph sizing",
+)
+@pytest.mark.parametrize("max_num_batched_tokens", [50, 2048])
+def test_sm70_speculative_capture_cap_fits_batched_tokens(max_num_batched_tokens):
+    # With speculative decoding the SM70 capture sizes reach 64; a token
+    # budget below that used to fail validation ("customized
+    # max_cudagraph_capture_size(=64) should be consistent with ... (=48)").
+    from vllm.config import ModelConfig, SpeculativeConfig
+
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model="facebook/opt-125m", dtype="float16"),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=16,
+            max_num_batched_tokens=max_num_batched_tokens,
+            max_model_len=max_num_batched_tokens,
+            enable_chunked_prefill=True,
+            is_encoder_decoder=False,
+        ),
+        speculative_config=SpeculativeConfig(model="ngram", num_speculative_tokens=3),
+    )
+
+    compilation_config = vllm_config.compilation_config
+    assert compilation_config.max_cudagraph_capture_size == max(
+        compilation_config.cudagraph_capture_sizes
+    )
+    assert compilation_config.max_cudagraph_capture_size <= max_num_batched_tokens
 
 
 @pytest.mark.skipif(
@@ -585,6 +645,10 @@ def test_sequence_parallelism_requires_full_graph_compilation(
     ) == expected_enable_sp
 
 
+@pytest.mark.skipif(
+    current_platform.is_cuda() and not current_platform.has_device_capability(80),
+    reason="Inductor does not compile bfloat16 below SM80",
+)
 def test_cached_compilation_config(default_vllm_config):
     import torch
     from torch._inductor.utils import run_and_get_code

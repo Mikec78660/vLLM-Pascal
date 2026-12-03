@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import TYPE_CHECKING
+import contextlib
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
 from vllm.utils.math_utils import round_up
@@ -16,12 +18,213 @@ logger = init_logger(__name__)
 
 class VerifyAndUpdateConfig:
     @staticmethod
+    def apply_runtime_defaults(vllm_config, defaults, phase: str, *, is_sm70: bool):
+        from vllm.model_executor.models.runtime_defaults import apply_runtime_defaults
+
+        return apply_runtime_defaults(vllm_config, defaults, phase, is_sm70=is_sm70)
+
+    @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         return
 
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         return
+
+
+def fla_schedule_family(model_config) -> str | None:
+    """Existing FLA consumers; this describes ownership, not new admission."""
+    if any(
+        getattr(getattr(model_config, name, None), "linear_key_head_dim", None)
+        is not None
+        for name in ("hf_text_config", "hf_config")
+    ):
+        return "gdn"
+    if getattr(model_config, "architecture", None) in {
+        "KimiLinearForCausalLM",
+        "BailingMoeV3ForCausalLM",
+        "Glm5NextForCausalLM",
+        "Glm5NextForConditionalGeneration",
+        "Glm5NextMTPModel",
+    }:
+        return "kda"
+    return None
+
+
+def effective_layer_policy_hash_fields(model, speculative, fields):
+    """Omit policy families with no consumer in the model contract.
+
+    This only selects cache factors; provider admission and dynamic dispatch
+    remain unchanged. Unknown/plugin architectures conservatively keep factors.
+    """
+    selected = set(fields)
+    architecture = getattr(model, "architecture", None)
+    if architecture is not None and architecture not in {
+        "Glm5NextForCausalLM",
+        "Glm5NextForConditionalGeneration",
+        "Glm5NextMTPModel",
+    }:
+        selected.difference_update(
+            {
+                "glm_exact_kda_gemv",
+                "glm_cublaslt",
+                "glm_fused_fg_b",
+                "glm_pp_mhc_materialize",
+            }
+        )
+    text = getattr(model, "hf_text_config", None)
+    if text is not None and getattr(text, "hc_count", 1) <= 1:
+        selected.discard("hc_prefill_sequence_parallel")
+        selected.discard("hc_mtp_prefill_sequence_parallel")
+        selected.discard("hc_prefill_peer_norm")
+    if text is not None and not getattr(text, "ple_layer_ids", None):
+        selected.discard("ple_spec_conv")
+    # A speculative draft can have a different quantization format. Keep the
+    # shared loader inputs until its own worker config describes that format.
+    if model is not None and speculative is None:
+        quantization = getattr(model, "quantization", None)
+        for field, formats in (
+            ("gptq_turbomind", ("gptq", "gptq_marlin")),
+            ("compressed_tensors_turbomind", ("compressed-tensors",)),
+            ("mxfp4_turbomind", ("mxfp4",)),
+        ):
+            if quantization not in formats:
+                selected.discard(field)
+    return tuple(field for field in fields if field in selected)
+
+
+def sm70_flash_next_batch_qualified(vllm_config: "VllmConfig") -> bool:
+    """Batch quality covers ordinary decode and MTP; other proposers await gates."""
+    speculative = vllm_config.speculative_config
+    return speculative is None or getattr(speculative, "method", None) == "mtp"
+
+
+def sm70_fp8_serialized_pipeline_qualified(vllm_config: "VllmConfig") -> bool:
+    """Retain the measured PP2/TP4 no-spec single-request validation boundary.
+
+    QPN8 and reversible-scale M1 use the same qualification. They do not
+    require this scheduling layout to execute; wider layouts need paired
+    output and concurrent workspace tests before lifting the boundary.
+    """
+    parallel_config = vllm_config.parallel_config
+    scheduler_config = vllm_config.scheduler_config
+    return bool(
+        parallel_config.pipeline_parallel_size == 2
+        and parallel_config.tensor_parallel_size == 4
+        and scheduler_config.max_num_seqs == 1
+        and not getattr(parallel_config, "enable_dbo", False)
+        and int(getattr(parallel_config, "ubatch_size", 0)) <= 1
+        and getattr(vllm_config, "speculative_config", None) is None
+    )
+
+
+def sm70_awq_prefill_projection_qualified(prefix: str) -> bool:
+    """Retain the measured AWQ exact-dense projection roles.
+
+    This is a quality boundary, not a shape or TP requirement. Renamed and
+    additional roles need a paired kernel/quality check before admission.
+    """
+    return prefix.rsplit(".", 1)[-1] in {
+        "gate_up_proj",
+        "down_proj",
+        "in_proj_qkvz",
+        "out_proj",
+        "o_proj",
+    }
+
+
+def sm70_dflash2_nvfp4_qualified(vllm_config: "VllmConfig") -> bool:
+    """Retained QPN2 whole-workload qualification, not operator capability.
+
+    TP, KV dtype and service concurrency are already outside this boundary.
+    Keep the draft selector/state contract until a broader quality gate passes.
+    """
+    parallel = vllm_config.parallel_config
+    spec = vllm_config.speculative_config
+    draft = getattr(spec, "draft_model_config", None)
+    hf = getattr(draft, "hf_config", None)
+    dflash = getattr(hf, "dflash_config", None) or {}
+    selector = (
+        int(dflash.get("selector_top_k", 0) or 0) if isinstance(dflash, Mapping) else 0
+    )
+    steps = int(getattr(spec, "num_speculative_tokens", 0) or 0)
+    method = getattr(spec, "method", None)
+    # Native MTP and non-speculative forward passes verify/decode through the
+    # same NVFP4 projections as DFlash2's target; local K/N and capability
+    # checks remain inside Qpn2NvFp4LinearKernel.
+    model = getattr(vllm_config, "model_config", None)
+    architectures = set(getattr(model, "architectures", ()) or ())
+    non_spec_model = bool(
+        spec is None
+        and model is not None
+        and architectures
+        & {
+            "Qwen3_5ForCausalLM",
+            "Qwen3_5ForConditionalGeneration",
+            "Qwen4ExpForCausalLM",
+            "Qwen4ExpForConditionalGeneration",
+        }
+        and str(getattr(model, "dtype", "")) in ("torch.float16", "float16")
+    )
+    workload = (
+        (method == "dflash" and steps == 7 and selector == 16)
+        or (method == "mtp" and 1 <= steps <= 7)
+        or non_spec_model
+    )
+    return bool(
+        workload
+        and parallel.pipeline_parallel_size == 1
+        and not parallel.enable_dbo
+        and int(parallel.ubatch_size or 0) <= 1
+    )
+
+
+def sm70_nvfp4_projection_qualified(prefix: str) -> bool:
+    """Roles covered by the existing real-weight QPN2 quality audit.
+
+    This whitelist is a temporary qualification boundary. Local K/N checks
+    belong to Qpn2NvFp4LinearKernel.can_implement, independent of these names.
+    """
+    return prefix.rsplit(".", 1)[-1] in {
+        "in_proj_qkvz",
+        "in_proj_qkvzba",
+        "qkv_proj",
+        "out_proj",
+        "o_proj",
+        "gate_up_proj",
+        "down_proj",
+    }
+
+
+def sm70_nvfp4_gate_up_qualified(layer) -> bool:
+    """Retained dense gated layout audited with the 5120-wide model."""
+    return bool(
+        getattr(layer, "prefix", "").rsplit(".", 1)[-1] == "gate_up_proj"
+        and getattr(layer, "input_size_per_partition", 0) == 5120
+        and getattr(layer, "output_size_per_partition", 0) > 0
+        and layer.output_size_per_partition % 64 == 0
+        and getattr(layer, "logical_widths", None)
+        == [layer.output_size_per_partition // 2] * 2
+    )
+
+
+def sm70_nvfp4_down_qualified(layer) -> bool:
+    """Retained QPN4 down projection audited with the 5120-wide model."""
+    return bool(
+        getattr(layer, "prefix", "").rsplit(".", 1)[-1] == "down_proj"
+        and getattr(layer, "input_size_per_partition", 0) > 0
+        and layer.input_size_per_partition % 128 == 0
+        and getattr(layer, "output_size_per_partition", 0) == 5120
+    )
+
+
+def sm70_nvfp4_qpn4_qualified(vllm_config: "VllmConfig") -> bool:
+    """QPN4's quality audit covers a single sequence without speculation."""
+    scheduler = getattr(vllm_config, "scheduler_config", None)
+    return (
+        int(getattr(scheduler, "max_num_seqs", 1)) == 1
+        and vllm_config.speculative_config is None
+    )
 
 
 class DeepseekV32ForCausalLM(VerifyAndUpdateConfig):
@@ -76,8 +279,14 @@ class Gemma4Config(VerifyAndUpdateConfig):
         with different head dimensions for prefill-decode disaggregation.
         """
         hf_text_config = vllm_config.model_config.hf_text_config
-        head_dim = getattr(hf_text_config, "head_dim", None)
-        global_head_dim = getattr(hf_text_config, "global_head_dim", None)
+        # head_dim is per-layer; __dict__ bypasses the heterogeneity guard.
+        head_dim = hf_text_config.__dict__.get("head_dim")
+        # global_head_dim only lives in per_layer_config.
+        per_layer = getattr(hf_text_config, "per_layer_config", None)
+        global_head_dim = None
+        if per_layer is not None:
+            with contextlib.suppress(ValueError, IndexError, AttributeError):
+                global_head_dim = per_layer["full_attention"].head_dim
 
         # Only force Triton when head dimensions actually differ AND the
         # larger one exceeds FlashAttention's kernel limit (head_size <= 256).
@@ -291,7 +500,7 @@ class LlamaBidirectionalConfig(VerifyAndUpdateConfig):
             "last": "LAST",
         }
 
-        pooling_type = pooling_type_map.get(hf_config.pooling, None)
+        pooling_type = pooling_type_map.get(hf_config.pooling)
         if pooling_type is None:
             raise ValueError(f"pool_type {hf_config.pooling!r} not supported")
 
@@ -361,9 +570,7 @@ class MambaModelConfig(VerifyAndUpdateConfig):
                     )
                 else:
                     cache_config.mamba_cache_mode = (
-                        "all"
-                        if model_config.supports_mamba_prefix_caching
-                        else "align"
+                        "all" if model_config.supports_mamba_prefix_caching else "align"
                     )
                     logger.warning(
                         "Mamba cache mode is set to '%s' for %s by default "
@@ -570,6 +777,85 @@ class Qwen3_5ForConditionalGenerationConfig(VerifyAndUpdateConfig):
             )
 
 
+def _strip_qwen4_exp_mrope(model_config: "ModelConfig") -> None:
+    configs = {
+        id(config): config
+        for config in (
+            getattr(model_config, "hf_config", None),
+            model_config.hf_text_config,
+        )
+        if config is not None
+    }
+    for config in configs.values():
+        rope_parameters = getattr(config, "rope_parameters", None)
+        if rope_parameters is not None:
+            rope_parameters.pop("mrope_section", None)
+            rope_parameters.pop("mrope_interleaved", None)
+
+
+class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConfig):
+    """Apply the Qwen3.5 hybrid-cache contract to Qwen4Exp."""
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        Qwen3_5ForConditionalGenerationConfig.verify_and_update_config(vllm_config)
+        text_config = vllm_config.model_config.hf_text_config
+        if text_config.hc_count <= 1:
+            raise ValueError("Qwen4Exp requires hc_count > 1")
+
+        parallel_config = vllm_config.parallel_config
+        if parallel_config.decode_context_parallel_size > 1 and getattr(
+            text_config, "indexer_n_heads", 0
+        ):
+            # One all-to-all per QSA layer replaces all-gather(LSE) plus
+            # reduce-scatter(output); on TP4/DCP2 V100 decode the combine drops
+            # from 31.9 to 19.9 us per layer. An explicit user choice still wins.
+            parallel_config.set_dcp_defaults(comm_backend="a2a")
+        uses_ple_or_qsa = bool(text_config.ple_layer_ids) or (
+            getattr(text_config, "indexer_n_heads", None) is not None
+        )
+        if uses_ple_or_qsa and (
+            parallel_config.enable_dbo or parallel_config.ubatch_size > 1
+        ):
+            raise NotImplementedError(
+                "Qwen4Exp PLE/QSA does not support dual-batch overlap or microbatching"
+            )
+
+        model_config = vllm_config.model_config
+        multimodal_config = model_config.multimodal_config
+        if multimodal_config is not None and multimodal_config.language_model_only:
+            _strip_qwen4_exp_mrope(model_config)
+
+        spec_config = vllm_config.speculative_config
+        if spec_config is not None and spec_config.method not in {
+            "mtp",
+            "ngram",
+            "ngram_gpu",
+        }:
+            raise NotImplementedError(
+                "Qwen4Exp speculative decoding supports only its native MTP "
+                "checkpoint and linear n-gram proposers"
+            )
+
+
+class Qwen4ExpForCausalLMConfig(Qwen4ExpForConditionalGenerationConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(vllm_config)
+        _strip_qwen4_exp_mrope(vllm_config.model_config)
+
+
+class Qwen4ExpMTPConfig(Qwen4ExpForConditionalGenerationConfig):
+    """Preserve MRoPE for a VL target and use 1D RoPE for a text target."""
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(vllm_config)
+        if hasattr(vllm_config.model_config.hf_config, "vision_config"):
+            return
+        _strip_qwen4_exp_mrope(vllm_config.model_config)
+
+
 class SnowflakeGteNewModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -607,6 +893,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Gemma3TextModel": Gemma3TextModelConfig,
     "Gemma4ForCausalLM": Gemma4Config,
     "Gemma4ForConditionalGeneration": Gemma4Config,
+    "Gemma4UnifiedForConditionalGeneration": Gemma4Config,
     "GptOssForCausalLM": GptOssForCausalLMConfig,
     "GteModel": SnowflakeGteNewModelConfig,
     "GteNewForSequenceClassification": GteNewModelConfig,
@@ -630,10 +917,104 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen3VLForSequenceClassification": Qwen3VLForSequenceClassificationConfig,
     "Qwen3_5ForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
     "Qwen3_5MoeForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
+    "Qwen4ExpForCausalLM": Qwen4ExpForCausalLMConfig,
+    "Qwen4ExpForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
+    "Qwen4ExpMTP": Qwen4ExpMTPConfig,
     "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
     "XLMRobertaModel": JinaRobertaModelConfig,
 }
 
-def sm70_flash_next_batch_qualified(vllm_config) -> bool:
-    """Qwen4Exp port: SM70 batched-MTP contract. Disabled on Pascal."""
-    return False
+
+def sm70_dflash2_verifier_qualified(
+    model_config: Any,
+    speculative_config: Any,
+    parallel_config: Any,
+) -> bool:
+    """Admit the quality-audited Qwen3.8 DFlash2 verifier contract.
+
+    Target quantization, KV dtype, TP degree, and service capacity are
+    intentionally not part of this admission. Each fast operator capability-
+    checks its local weight, cache dtype, and live batch shape, then falls back
+    independently when it cannot handle that contract.
+    """
+    import torch
+
+    if any(
+        config is None
+        for config in (
+            model_config,
+            speculative_config,
+            parallel_config,
+        )
+    ):
+        return False
+
+    draft_model_config = getattr(speculative_config, "draft_model_config", None)
+    draft_hf_config = getattr(draft_model_config, "hf_config", None)
+    dflash_config = getattr(draft_hf_config, "dflash_config", None) or {}
+    selector_top_k = (
+        int(dflash_config.get("selector_top_k", 0) or 0)
+        if isinstance(dflash_config, Mapping)
+        else 0
+    )
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    architectures = set(getattr(model_config, "architectures", ()) or ())
+    return bool(
+        architectures & {"Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"}
+        and getattr(model_config, "dtype", None) == torch.float16
+        and getattr(hf_text_config, "hidden_size", None) == 5120
+        and getattr(hf_text_config, "num_attention_heads", None) == 24
+        and getattr(hf_text_config, "num_key_value_heads", None) == 4
+        and getattr(hf_text_config, "head_dim", None) == 256
+        and getattr(speculative_config, "method", None) == "dflash"
+        and int(getattr(speculative_config, "num_speculative_tokens", 0) or 0) == 7
+        and selector_top_k == 16
+        and getattr(parallel_config, "pipeline_parallel_size", 0) == 1
+        and not getattr(parallel_config, "enable_dbo", False)
+        and int(getattr(parallel_config, "ubatch_size", 0) or 0) <= 1
+    )
+
+
+def sm70_mtp_verifier_qualified(
+    model_config: Any,
+    speculative_config: Any,
+    parallel_config: Any,
+) -> bool:
+    """Admit Qwen3.5/3.8 and Qwen4Exp native MTP targets to shared verifier routes.
+
+    Covers both the 5120-wide GQA (Qwen3.5/3.8) and 2560-wide QSA/GDN (Qwen4Exp)
+    backbones verifying one to seven drafts at a time across TP degrees; local
+    operators independently check shard shapes and capabilities.
+    """
+    import torch
+
+    if any(c is None for c in (model_config, speculative_config, parallel_config)):
+        return False
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    architectures = set(getattr(model_config, "architectures", ()) or ())
+    steps = int(getattr(speculative_config, "num_speculative_tokens", 0) or 0)
+    is_qwen3_5_mtp = bool(
+        architectures & {"Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"}
+        and getattr(hf_text_config, "hidden_size", None) == 5120
+        and getattr(hf_text_config, "num_attention_heads", None) == 24
+        and getattr(hf_text_config, "num_key_value_heads", None) == 4
+        and getattr(hf_text_config, "head_dim", None) == 256
+    )
+    is_qwen4_exp_mtp = bool(
+        architectures & {"Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"}
+        and getattr(hf_text_config, "hidden_size", None) == 2560
+        and getattr(hf_text_config, "num_attention_heads", None) == 24
+        and getattr(hf_text_config, "num_key_value_heads", None) in (1, 2)
+        and getattr(hf_text_config, "head_dim", None) == 256
+        and getattr(hf_text_config, "linear_key_head_dim", None) == 128
+        and getattr(hf_text_config, "linear_value_head_dim", None) == 128
+    )
+    return bool(
+        (is_qwen3_5_mtp or is_qwen4_exp_mtp)
+        and getattr(model_config, "dtype", None) == torch.float16
+        and getattr(speculative_config, "method", None) == "mtp"
+        and 1 <= steps <= 7
+        and getattr(parallel_config, "pipeline_parallel_size", 0) == 1
+        and not getattr(parallel_config, "enable_dbo", False)
+        and int(getattr(parallel_config, "ubatch_size", 0) or 0) <= 1
+    )

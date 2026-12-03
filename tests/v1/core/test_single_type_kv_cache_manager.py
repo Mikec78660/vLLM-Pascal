@@ -14,9 +14,18 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
+    FullAttentionManager,
+    MambaManager,
+    PrefixAnchoredSWAManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import ChunkedLocalAttentionSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import (
+    ChunkedLocalAttentionSpec,
+    FullAttentionSpec,
+    MambaSpec,
+    PrefixAnchoredSWASpec,
+    SlidingWindowSpec,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -84,7 +93,7 @@ def test_chunked_local_attention_possible_cached_prefix():
             kv_cache_group_ids=[0],
             block_pool=block_pool,
             kv_cache_spec=chunked_local_attention_spec,
-            use_eagle=False,
+            drop_eagle_block=False,
             alignment_tokens=block_size,
         )[0]
         assert len(computed_blocks) == expect_length
@@ -155,7 +164,7 @@ def test_sliding_window_possible_cached_prefix():
             kv_cache_group_ids=[0],
             block_pool=block_pool,
             kv_cache_spec=sliding_window_spec,
-            use_eagle=False,
+            drop_eagle_block=False,
             alignment_tokens=block_size,
         )[0]
         assert len(computed_blocks) == expect_length
@@ -325,6 +334,34 @@ def test_sliding_window_remove_skipped_blocks():
     assert_block_id(block_table, [null_block_id] * 4 + original_block_ids[4:])
 
 
+def test_sliding_window_hold_reply_window():
+    """hold_reply_window: expired pages are freed one alignment plus two pages
+    behind the live window, so the run a hit at the sequence's last aligned
+    boundary reads is still held (and cached) when the request ends."""
+    spec = SlidingWindowSpec(
+        block_size=2,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
+        sliding_window=4,
+    )
+    block_pool = BlockPool(num_gpu_blocks=100, enable_caching=True, hash_block_size=2)
+    manager = get_sliding_window_manager(spec, block_pool)
+    manager.alignment_tokens = 4
+    manager.hold_reply_window = True
+    blocks = block_pool.get_new_blocks(8)
+    manager.req_to_blocks["test"] = list(blocks)
+    null = block_pool.null_block
+
+    # 11 computed: tokens 0-7 left the window, the lag (4 + 2 * 2) keeps them.
+    manager.remove_skipped_blocks("test", 11)
+    assert null not in manager.req_to_blocks["test"]
+    # 15 computed: 12 skipped, 4 past the lag: blocks 0 and 1 go.
+    manager.remove_skipped_blocks("test", 15)
+    table = manager.req_to_blocks["test"]
+    assert table[:2] == [null, null] and null not in table[2:]
+
+
 def test_get_num_blocks_to_allocate():
     block_size = 2
     sliding_window_spec = SlidingWindowSpec(
@@ -481,3 +518,158 @@ def test_predictor_matches_allocator_blocks_calculation_with_admission_cap():
             f"but allocator pulled {len(new_blocks)}"
         )
         total_computed = num_tokens
+
+
+def test_prefix_anchored_swa_remove_skipped_blocks_gap_range():
+    block_size = 4
+    spec = PrefixAnchoredSWASpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
+        decode_sliding_window=8,
+    )
+    block_pool = BlockPool(
+        num_gpu_blocks=2000, enable_caching=True, hash_block_size=block_size
+    )
+    manager = PrefixAnchoredSWAManager(
+        spec,
+        block_pool=block_pool,
+        enable_caching=True,
+        kv_cache_group_id=0,
+    )
+
+    null_block_id = block_pool.null_block.block_id
+    original_block_ids = list(range(1000, 1010))
+    block_table = [KVCacheBlock(id_) for id_ in original_block_ids]
+    manager.req_to_blocks["test"] = block_table
+
+    prefix_len = 16
+
+    # Without num_prompt_tokens, gap blocks are not evicted (full-attention
+    # default path).
+    manager.remove_skipped_blocks("test", 28)
+    assert [b.block_id for b in block_table] == original_block_ids
+
+    # Gap = block 4 only (tokens [16, 20) fall in the gap).
+    manager.remove_skipped_blocks("test", 28, num_prompt_tokens=prefix_len)
+    expected = original_block_ids.copy()
+    expected[4] = null_block_id
+    assert [b.block_id for b in block_table] == expected
+
+    # Window moves: blocks 5 and 6 also enter the gap; block 4 is already
+    # null and stays null.
+    manager.remove_skipped_blocks("test", 36, num_prompt_tokens=prefix_len)
+    expected[5] = null_block_id
+    expected[6] = null_block_id
+    assert [b.block_id for b in block_table] == expected
+
+    # Blocks holding the prefix and the live decode window are never touched.
+    assert [b.block_id for b in block_table[:4]] == original_block_ids[:4]
+    assert [b.block_id for b in block_table[7:]] == original_block_ids[7:]
+
+
+def test_prefix_anchored_swa_spec_merge():
+    def make_spec(window: int) -> PrefixAnchoredSWASpec:
+        return PrefixAnchoredSWASpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=64,
+            dtype=torch.float16,
+            decode_sliding_window=window,
+        )
+
+    merged = PrefixAnchoredSWASpec.merge([make_spec(128), make_spec(128)])
+    assert isinstance(merged, PrefixAnchoredSWASpec)
+    assert merged.decode_sliding_window == 128
+    assert merged.block_size == 16
+    assert merged.num_kv_heads == 2
+    assert merged.head_size == 64
+    assert merged.head_size_v == 64
+    assert merged.dtype == torch.float16
+
+    with pytest.raises(AssertionError):
+        PrefixAnchoredSWASpec.merge([make_spec(128), make_spec(64)])
+
+
+def test_prefix_anchored_swa_manager_registered():
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        get_manager_for_kv_cache_spec,
+        spec_manager_map,
+    )
+
+    assert spec_manager_map[PrefixAnchoredSWASpec] is PrefixAnchoredSWAManager
+
+    spec = PrefixAnchoredSWASpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float16,
+        decode_sliding_window=128,
+    )
+    block_pool = BlockPool(num_gpu_blocks=100, enable_caching=False, hash_block_size=16)
+    manager = get_manager_for_kv_cache_spec(
+        spec,
+        max_in_flight_tokens=1024,
+        max_model_len=4096,
+        block_pool=block_pool,
+        enable_caching=False,
+        kv_cache_group_id=0,
+    )
+    assert isinstance(manager, PrefixAnchoredSWAManager)
+    assert manager.decode_sliding_window == 128
+
+
+def test_mamba_honors_eagle_cache_drop() -> None:
+    block_size = 16
+    num_blocks = 5
+    full_group_id, mamba_group_id = 0, 1
+    block_pool = BlockPool(
+        num_gpu_blocks=64,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    block_hashes = [BlockHash(f"block-{i}".encode()) for i in range(num_blocks)]
+
+    for group_id, block_offset in ((full_group_id, 10), (mamba_group_id, 20)):
+        for index, block_hash in enumerate(block_hashes):
+            block_pool.cached_block_hash_to_block.insert(
+                make_block_hash_with_group_id(block_hash, group_id),
+                block_pool.blocks[block_offset + index],
+            )
+
+    full_spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float16,
+    )
+    mamba_spec = MambaSpec(
+        block_size=block_size,
+        shapes=((1,),),
+        dtypes=(torch.float16,),
+        mamba_cache_mode="align",
+    )
+
+    def hit_length(manager, group_id, spec, use_eagle: bool) -> int:
+        return len(
+            manager.find_longest_cache_hit(
+                block_hashes=block_hashes,
+                max_length=num_blocks * block_size,
+                kv_cache_group_ids=[group_id],
+                block_pool=block_pool,
+                kv_cache_spec=spec,
+                drop_eagle_block=use_eagle,
+                alignment_tokens=block_size,
+            )[0]
+        )
+
+    assert (
+        hit_length(FullAttentionManager, full_group_id, full_spec, False) == num_blocks
+    )
+    assert hit_length(MambaManager, mamba_group_id, mamba_spec, False) == num_blocks
+
+    full_hit = hit_length(FullAttentionManager, full_group_id, full_spec, True)
+    mamba_hit = hit_length(MambaManager, mamba_group_id, mamba_spec, True)
+    assert full_hit == num_blocks - 1
+    assert mamba_hit == full_hit

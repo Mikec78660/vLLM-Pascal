@@ -1,7 +1,15 @@
-"""HF config re-export for Qwen4Exp (flash-next) models.
-The real config class lives in vllm.models.qwen4_exp.config so that
-vLLM config loading resolves to our ported implementation.
-"""
-from vllm.models.qwen4_exp.config import Qwen4ExpConfig, Qwen4ExpTextConfig
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Exports for the package-owned Qwen4Exp configs."""
 
-__all__ = ["Qwen4ExpConfig", "Qwen4ExpTextConfig"]
+from vllm.models.qwen4_exp.config import (
+    Qwen4ExpConfig,
+    Qwen4ExpTextConfig,
+    Qwen4ExpVisionConfig,
+)
+
+__all__ = [
+    "Qwen4ExpConfig",
+    "Qwen4ExpTextConfig",
+    "Qwen4ExpVisionConfig",
+]

@@ -5,6 +5,7 @@ import os
 import pickle
 import queue
 import signal
+import sys
 import threading
 import time
 import traceback
@@ -27,6 +28,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
+from vllm.config.execution_policy import ple_policy
 from vllm.distributed import destroy_distributed_environment, destroy_model_parallel
 from vllm.distributed.device_communicators.shm_broadcast import Handle, MessageQueue
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -42,6 +44,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.envs import enable_envs_cache
 from vllm.logger import init_logger
+from vllm.model_executor.layers.ple_offload_layer import ple_offload_enabled
 from vllm.platforms import current_platform
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.utils import numa_utils
@@ -173,7 +176,46 @@ class MultiprocExecutor(Executor):
 
             # For CPU backend only, to setup OpenMP threads affinity
             cpu_omp_manager = OMPProcessManager(self.vllm_config)
-            for local_rank in range(self.local_world_size):
+            if inherited_fds is None and current_platform.is_cuda():
+                # A spawned worker only receives its arguments after it has
+                # started the interpreter and imported vLLM (~15 s), so
+                # starting workers one after another serializes that import.
+                # Start them concurrently; the OMP setup is CPU-only.
+                from concurrent.futures import ThreadPoolExecutor
+
+                def start(local_rank: int) -> UnreadyWorkerProcHandle:
+                    global_rank = global_start_rank + local_rank
+                    return WorkerProc.make_worker_process(
+                        vllm_config=self.vllm_config,
+                        local_rank=local_rank,
+                        rank=global_rank,
+                        distributed_init_method=distributed_init_method,
+                        input_shm_handle=scheduler_output_handle,
+                        shared_worker_lock=shared_worker_lock,
+                        is_driver_worker=self._is_driver_worker(global_rank),
+                        inherited_fds=None,
+                    )
+
+                with ThreadPoolExecutor(self.local_world_size) as pool:
+                    futures = [
+                        pool.submit(start, r) for r in range(self.local_world_size)
+                    ]
+                    for future in futures:
+                        # Record each started worker so a failure still
+                        # terminates the others.
+                        try:
+                            unready_workers.append(future.result())
+                        except Exception:
+                            for other in futures:
+                                if other is not future and not other.exception():
+                                    handle = other.result()
+                                    if handle not in unready_workers:
+                                        unready_workers.append(handle)
+                            raise
+            for local_rank in range(
+                0 if not unready_workers else self.local_world_size,
+                self.local_world_size,
+            ):
                 global_rank = global_start_rank + local_rank
                 is_driver_worker = self._is_driver_worker(global_rank)
                 with cpu_omp_manager.configure_omp_envs(
@@ -441,6 +483,9 @@ class MultiprocExecutor(Executor):
 
     def shutdown(self):
         """Properly shut down the executor and its workers"""
+        finalizer = getattr(self, "_finalizer", None)
+        if finalizer is not None:
+            finalizer.detach()
         if not getattr(self, "shutting_down", False):
             logger.debug("Triggering shutdown of workers")
             self.shutting_down = True
@@ -458,14 +503,20 @@ class MultiprocExecutor(Executor):
                     # Shutdown response queues
                     if w.worker_response_mq is not None:
                         w.worker_response_mq.shutdown()
+                        if w.worker_response_mq.buffer is not None:
+                            w.worker_response_mq.buffer.close()
                         w.worker_response_mq = None
 
         if rpc_broadcast_mq := getattr(self, "rpc_broadcast_mq", None):
             rpc_broadcast_mq.shutdown()
+            if rpc_broadcast_mq.buffer is not None:
+                rpc_broadcast_mq.buffer.close()
             self.rpc_broadcast_mq = None
         if response_mqs := getattr(self, "response_mqs", None):
             for mq in response_mqs:
                 mq.shutdown()
+                if mq.buffer is not None:
+                    mq.buffer.close()
             self.response_mqs = []
 
     def check_health(self) -> None:
@@ -476,8 +527,16 @@ class MultiprocExecutor(Executor):
     def max_concurrent_batches(self) -> int:
         # PP requires PP-size concurrent batches to fill the pipeline.
         pp_size = self.parallel_config.pipeline_parallel_size
+        if envs.VLLM_V41_PP_SERIAL == "1":
+            # One request, synchronous speculative decoding: only one step is
+            # ever in flight, and filling the queue would only add empty steps.
+            return 1
         if pp_size <= 1 and self.scheduler_config.async_scheduling:
-            return max(2, envs.VLLM_SM70_ASYNC_SCHEDULING_QUEUE_DEPTH)
+            return max(2, self.scheduler_config.sm70_queue_depth())
+        if envs.VLLM_V41_PP_MICRO == "1" and envs.VLLM_V41_PP_AHEAD == "1":
+            # Every micro-batch keeps its next step queued behind the one in
+            # flight: two steps per pipeline slot.
+            return 2 * pp_size
         return pp_size
 
     def _get_output_rank(self) -> int:
@@ -543,6 +602,7 @@ class WorkerProc:
     """Wrapper that runs one Worker in a separate process."""
 
     READY_STR = "READY"
+    _ASYNC_OUTPUT_STOP = object()
     rpc_broadcast_mq: MessageQueue | None
     worker_response_mq: MessageQueue | None
 
@@ -612,6 +672,10 @@ class WorkerProc:
 
         # Load model
         self.worker.init_device()
+        if ple_offload_enabled(vllm_config) and not ple_policy(vllm_config).hybrid:
+            self.worker.spawn_ple_offload()
+        elif ple_policy(vllm_config).hybrid:
+            self.worker.prepare_ple_offload_spawn()
         # Update process title now that parallel groups are initialized
         self.setup_proc_title_and_log_prefix(
             enable_ep=vllm_config.parallel_config.enable_expert_parallel
@@ -620,6 +684,13 @@ class WorkerProc:
             self.worker.elastic_ep_execute("load_model")
         else:
             self.worker.load_model()
+        if ple_policy(vllm_config).hybrid:
+            # Hybrid mode retains a large pinned shard in every TP worker.
+            # Load those shards before the file-backed PLE worker scans the
+            # checkpoint so startup does not create avoidable memory pressure.
+            self.worker.spawn_ple_offload()
+        if ple_offload_enabled(vllm_config):
+            self.worker.wait_ple_offload_ready()
 
         scheduler_config = vllm_config.scheduler_config
         self.use_async_scheduling = scheduler_config.async_scheduling
@@ -641,7 +712,9 @@ class WorkerProc:
 
         # Enable environment variable cache (e.g. assume no more
         # environment variable overrides after this point)
-        enable_envs_cache()
+        from vllm.config.policy_defaults import engine_policy_aliases
+
+        enable_envs_cache(exclude=engine_policy_aliases(vllm_config))
 
     @staticmethod
     def make_worker_process(
@@ -756,13 +829,38 @@ class WorkerProc:
         return cast(list[WorkerProcHandle], ready_proc_handles)
 
     def shutdown(self):
-        if self.rpc_broadcast_mq is not None:
-            self.rpc_broadcast_mq.shutdown()
-        if self.worker_response_mq is not None:
-            self.worker_response_mq.shutdown()
-        self.worker.shutdown()
+        rpc_mq = self.rpc_broadcast_mq
+        resp_mq = self.worker_response_mq
+        if rpc_mq is not None:
+            rpc_mq.shutdown()
+        if resp_mq is not None:
+            resp_mq.shutdown()
         self.rpc_broadcast_mq = None
         self.worker_response_mq = None
+        if getattr(self, "use_async_scheduling", False) and hasattr(
+            self, "async_output_queue"
+        ):
+            self.async_output_queue.put(self._ASYNC_OUTPUT_STOP)
+            if hasattr(self, "async_output_copy_thread"):
+                self.async_output_copy_thread.join(timeout=0.5)
+        if rpc_mq is not None and rpc_mq.buffer is not None:
+            rpc_mq.buffer.close()
+        if resp_mq is not None and resp_mq.buffer is not None:
+            resp_mq.buffer.close()
+        from vllm.distributed import parallel_state
+
+        for group in (
+            parallel_state._TP,
+            parallel_state._DCP,
+            parallel_state._INNER_DP_WORLD,
+            parallel_state._WORLD,
+        ):
+            if group is not None and group.mq_broadcaster is not None:
+                group.mq_broadcaster.shutdown()
+                if group.mq_broadcaster.buffer is not None:
+                    group.mq_broadcaster.buffer.close()
+                group.mq_broadcaster = None
+        self.worker.shutdown()
         destroy_model_parallel()
         destroy_distributed_environment()
 
@@ -795,6 +893,12 @@ class WorkerProc:
     def worker_main(*args, **kwargs):
         """Worker initialization and execution loops.
         This runs a background process"""
+
+        # VLLM_V41_SWITCH_US (default unset): GIL switch interval of this
+        # process. The default 5 ms lets a busy Python thread hold the GIL
+        # that long while a helper thread (output send, input receive) waits.
+        if envs.VLLM_V41_SWITCH_US:
+            sys.setswitchinterval(float(envs.VLLM_V41_SWITCH_US) * 1e-6)
 
         # Signal handler used for graceful termination.
         # SystemExit exception is only raised once to allow this and worker
@@ -892,6 +996,8 @@ class WorkerProc:
             raise e
 
         finally:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
             if ready_writer is not None:
                 ready_writer.close()
             if death_pipe is not None:
@@ -899,6 +1005,8 @@ class WorkerProc:
             # Clean up once worker exits busy loop
             if worker is not None:
                 worker.shutdown()
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
 
     class ResponseStatus(Enum):
         SUCCESS = auto()
@@ -945,15 +1053,74 @@ class WorkerProc:
 
         while True:
             output = self.async_output_queue.get()
+            if output is self._ASYNC_OUTPUT_STOP:
+                break
             self.enqueue_output(output)
 
     def worker_busy_loop(self):
         """Main busy loop for Multiprocessing Workers"""
         assert self.rpc_broadcast_mq is not None
+        from vllm.v1 import v41_trace
+
+        if v41_trace.ENABLED and self.rank % 4 == 0:
+            v41_trace.set_role(f"w{self.rank}")
+        pin = envs.VLLM_V41_PIN_CORES
+        pin_others = None
+        if pin:
+            # VLLM_V41_PIN_CORES="c0,c1,..." (one physical core per local rank,
+            # on its GPU's NUMA node; VLLM_V41_PIN_NUMA="n0,n1,..." those
+            # nodes): the main thread launches every kernel of a step, and
+            # unpinned it shared a physical core (HT sibling) with a 100%
+            # busy-polling native thread (NCCL proxy with a receive always
+            # posted), so one S0 TP rank launched ~2x slower and held the TP
+            # all-reduces back by ~7 ms per step. Only the main thread gets
+            # the core; every other thread (also ones created later, which
+            # inherit the main thread's mask) is moved to the rest of the
+            # NUMA node.
+            cores = [int(x) for x in pin.split(",")]
+            nodes = [
+                int(x)
+                for x in (envs.VLLM_V41_PIN_NUMA or ",".join("0" for _ in cores)).split(
+                    ","
+                )
+            ]
+            local = self.rank % len(cores)
+            ncpu = os.cpu_count() or 1
+            half = ncpu // 2
+            mine = {cores[local], cores[local] + half}
+            reserved = {c for c in cores} | {c + half for c in cores}
+            engine = envs.VLLM_V41_PIN_ENGINE
+            if engine:
+                reserved |= {int(x) for x in engine.split(",")}
+            node = nodes[local]
+            node_cpus = set()
+            try:
+                with open(f"/sys/devices/system/node/node{node}/cpulist") as f:
+                    for part in f.read().strip().split(","):
+                        a, _, b = part.partition("-")
+                        node_cpus |= set(range(int(a), int(b or a) + 1))
+            except OSError:
+                node_cpus = set(range(ncpu))
+            pin_others = (node_cpus - reserved) or (node_cpus - mine)
+            setaffinity = getattr(os, "sched_setaffinity", None)
+            if setaffinity is not None:
+                setaffinity(0, mine)
+        else:
+            setaffinity = None
+        main_tid = threading.get_native_id()
+        loops = 0
         while True:
+            if setaffinity is not None and pin_others is not None and loops % 512 == 0:
+                for tid in os.listdir("/proc/self/task"):
+                    if int(tid) != main_tid:
+                        with suppress(OSError):
+                            setaffinity(int(tid), pin_others)
+            loops += 1
             method, args, kwargs, output_rank = self.rpc_broadcast_mq.dequeue(
                 indefinite=True
             )
+            if v41_trace.ENABLED:
+                v41_trace.mark("deq", m=method if isinstance(method, str) else "fn")
             try:
                 if isinstance(method, str):
                     func = getattr(self.worker, method)
@@ -961,6 +1128,8 @@ class WorkerProc:
                     func = partial(cloudpickle.loads(method), self.worker)
 
                 output = func(*args, **kwargs)
+                if v41_trace.ENABLED:
+                    v41_trace.mark("done")
             except Exception as e:
                 # Notes have been introduced in python 3.11
                 if hasattr(e, "add_note"):
@@ -974,6 +1143,8 @@ class WorkerProc:
 
             if output_rank is None or self.rank == output_rank:
                 self.handle_output(output)
+                if v41_trace.ENABLED:
+                    v41_trace.mark("out_sent")
 
     @staticmethod
     def setup_proc_title_and_log_prefix(enable_ep: bool) -> None:

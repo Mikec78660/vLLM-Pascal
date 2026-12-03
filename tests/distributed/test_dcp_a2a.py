@@ -104,10 +104,30 @@ def _distributed_run(fn, world_size: int, extra_env: dict[str, str]) -> None:
 class TestDCPCommBackendConfig:
     """Test --dcp-comm-backend config validation."""
 
-    def test_default_is_ag_rs(self):
-        """Default comm backend is ag_rs."""
+    def test_default_is_unset_then_ag_rs(self):
+        """The backend starts unset so a model default can fill it; the stock
+        default is ag_rs."""
         config = ParallelConfig()
+        assert config.dcp_comm_backend is None
+        config.set_dcp_defaults()
         assert config.dcp_comm_backend == "ag_rs"
+
+    def test_model_default_fills_only_unset_backend(self):
+        """A model preference applies only when the user left the option unset."""
+        config = ParallelConfig(tensor_parallel_size=4, decode_context_parallel_size=2)
+        config.set_dcp_defaults(comm_backend="a2a")
+        assert config.dcp_comm_backend == "a2a"
+        # Stock defaults resolved afterwards must not undo the model choice.
+        config.set_dcp_defaults()
+        assert config.dcp_comm_backend == "a2a"
+
+        explicit = ParallelConfig(
+            tensor_parallel_size=4,
+            decode_context_parallel_size=2,
+            dcp_comm_backend="ag_rs",
+        )
+        explicit.set_dcp_defaults(comm_backend="a2a")
+        assert explicit.dcp_comm_backend == "ag_rs"
 
     def test_a2a_requires_dcp_greater_than_1(self):
         """A2A backend requires decode_context_parallel_size > 1."""
@@ -316,6 +336,37 @@ class TestLSEWeightedCombine:
         assert _dcp_a2a_lse_pack_dim(torch.bfloat16) == 2
         assert _dcp_a2a_lse_pack_dim(torch.float16) == 2
         assert _dcp_a2a_lse_pack_dim(torch.float32) == 1
+
+
+def test_preallocated_fp32_workspace_covers_max_batch():
+    from vllm.v1.attention.ops.dcp_alltoall import (
+        _dcp_a2a_send_recv_buffers,
+        prealloc_dcp_a2a_workspace,
+    )
+    from vllm.v1.worker.workspace import (
+        init_workspace_manager,
+        lock_workspace,
+        reset_workspace_manager,
+    )
+
+    device = torch.device("cpu")
+    max_rows, world_size, heads, head_dim = 4096, 2, 6, 256
+    init_workspace_manager(device)
+    try:
+        prealloc_dcp_a2a_workspace(
+            max_rows, world_size, heads, head_dim, torch.float32, device
+        )
+        lock_workspace()
+        first_send, _ = _dcp_a2a_send_recv_buffers(
+            (world_size, 24, heads, head_dim + 1), device, torch.float32
+        )
+        send, recv = _dcp_a2a_send_recv_buffers(
+            (world_size, max_rows, heads, head_dim + 1), device, torch.float32
+        )
+        assert send.data_ptr() == first_send.data_ptr()
+        assert recv.data_ptr() == send.data_ptr() + send.nbytes
+    finally:
+        reset_workspace_manager()
 
 
 class TestPackedA2AKernels:

@@ -2,15 +2,21 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
+import hashlib
+import math
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from pydantic import Field, SkipValidation, field_validator, model_validator
 from typing_extensions import Self
 
 from vllm.config import LoadConfig
+from vllm.config.cache import CacheDType
 from vllm.config.kernel import MoEBackend
 from vllm.config.model import ModelConfig
 from vllm.config.parallel import ParallelConfig
+from vllm.config.sm70_dflash2 import Sm70DFlash2Config
+from vllm.config.speculative_sampling import SpeculativeSamplingPolicy
 from vllm.config.utils import config
 from vllm.logger import init_logger
 from vllm.transformers_utils.config import get_hf_text_config
@@ -43,6 +49,7 @@ MTPModelTypes = Literal[
     "exaone_moe_mtp",
     "exaone4_5_mtp",
     "qwen3_next_mtp",
+    "qwen4_exp_mtp",
     "qwen3_5_mtp",
     "longcat_flash_mtp",
     "mtp",
@@ -52,7 +59,8 @@ MTPModelTypes = Literal[
     "gemma4_mtp",
 ]
 NgramGPUTypes = Literal["ngram_gpu"]
-DFlashModelTypes = Literal["dflash", "dflash_ddtree"]
+DFlashModelTypes = Literal["dflash"]
+DFlashDDTreeModelTypes = Literal["dflash_ddtree"]
 DSparkModelTypes = Literal["dspark"]
 DDTreeBuildMode = Literal["best_first", "root_leaf", "spine_leaf"]
 EagleModelTypes = Literal[
@@ -61,6 +69,7 @@ EagleModelTypes = Literal[
     "extract_hidden_states",
     MTPModelTypes,
     DFlashModelTypes,
+    DFlashDDTreeModelTypes,
     DSparkModelTypes,
 ]
 SpeculativeMethod = Literal[
@@ -77,6 +86,84 @@ RejectionSampleMethod = Literal["standard", "synthetic"]
 DraftSampleMethod = Literal["greedy", "probabilistic"]
 
 
+def _get_dflash2_checkpoint_draft_tokens(hf_config: Any) -> int | None:
+    """Return the checkpoint-native DFlash2 draft width when declared."""
+    dflash_config = getattr(hf_config, "dflash_config", None) or {}
+    selector_top_k = int(dflash_config.get("selector_top_k", 0) or 0)
+    block_size = int(dflash_config.get("block_size", 0) or 0)
+    if selector_top_k <= 0 or block_size <= 1:
+        return None
+    return block_size - 1
+
+
+def _is_inkling2_target(target_model_config: Any) -> bool:
+    architectures = getattr(target_model_config, "architectures", None) or []
+    return any(str(a).startswith("Inkling2") for a in architectures)
+
+
+def _is_inkling2_draft(hf_config: Any) -> bool:
+    return getattr(hf_config, "model_type", None) == "inkling2_dspark"
+
+
+def get_dflash_model_draft_tokens(speculative_config: Any) -> int:
+    """Return the block width produced by the DFlash checkpoint itself.
+
+    Lookup-augmented DFlash2 may hand a wider proposal to the target, but its
+    model/convolutions must retain the block size used during training.
+    """
+    verify_tokens = int(getattr(speculative_config, "num_speculative_tokens", 0) or 0)
+    if getattr(speculative_config, "method", None) != "dflash" or not getattr(
+        speculative_config, "ngram_assist", False
+    ):
+        return verify_tokens
+
+    draft_model_config = getattr(speculative_config, "draft_model_config", None)
+    hf_config = getattr(draft_model_config, "hf_config", None)
+    trained_tokens = _get_dflash2_checkpoint_draft_tokens(hf_config)
+    if trained_tokens is not None and trained_tokens < verify_tokens:
+        return trained_tokens
+    return verify_tokens
+
+
+def uses_adaptive_dflash_lookup(speculative_config: Any) -> bool:
+    """Whether DFlash2 can switch between model and augmented widths."""
+    verify_tokens = int(getattr(speculative_config, "num_speculative_tokens", 0) or 0)
+    return (
+        getattr(speculative_config, "method", None) == "dflash"
+        and bool(getattr(speculative_config, "ngram_assist", False))
+        and 0 < get_dflash_model_draft_tokens(speculative_config) < verify_tokens
+    )
+
+
+def match_target_rope_scaling(target, draft) -> bool:
+    """Rotate MTP draft positions exactly like a window-extended target.
+
+    The stock MTP checkpoint ships its target's native RoPE. When the target
+    serves a longer window with scaled RoPE (YaRN), the draft attends over the
+    same positions and must use the same scaling and position range. Returns
+    whether the draft config was changed.
+    """
+    if target is None or draft is None:
+        return False
+    target_text, draft_text = target.hf_text_config, draft.hf_text_config
+    target_rope = dict(getattr(target_text, "rope_parameters", None) or {})
+    draft_rope = dict(getattr(draft_text, "rope_parameters", None) or {})
+    if target_rope.get("rope_type", "default") == "default":
+        return False
+    if draft_rope.get("rope_type", "default") != "default":
+        return False
+    if target_rope.get("rope_theta") != draft_rope.get("rope_theta"):
+        return False
+    draft_text.rope_parameters = target_rope
+    draft_text.max_position_embeddings = target_text.max_position_embeddings
+    logger.info(
+        "MTP draft RoPE follows the target's %s scaling over %d positions.",
+        target_rope.get("rope_type"),
+        target_text.max_position_embeddings,
+    )
+    return True
+
+
 @config
 class SpeculativeConfig:
     """Configuration for speculative decoding."""
@@ -86,7 +173,8 @@ class SpeculativeConfig:
     # General speculative decoding control
     num_speculative_tokens: int = Field(default=None, gt=0)  # type: ignore[assignment]
     """The number of speculative tokens, if provided. It will default to the
-    number in the draft model config if present, otherwise, it is required."""
+    number in the draft model config if present; selector-based DFlash2 uses
+    checkpoint ``block_size - 1``. Otherwise, it is required."""
     model: str | None = None
     """The name of the draft model, eagle head, or additional weights, if
     provided."""
@@ -106,6 +194,12 @@ class SpeculativeConfig:
     warn users when they mistakenly provide the wrong argument."""
 
     # Draft model configuration
+    mtp_expert_quantization: Literal["fp8"] | None = None
+    """Opt in to FP8-resident Qwen4Exp MTP experts on SM70 with an AWQ or
+    ModelOpt checkpoint whose MTP experts are unquantized. Serialized block-FP8
+    MTP experts use their checkpoint scales without this online-conversion flag.
+    Target weights are unchanged.
+    """
     quantization: me_quant.QuantizationMethods | str | None = None
     """Quantization method that was used to quantize the draft model weights.
     If `None`, we assume the model weights are not quantized. Note that it only
@@ -119,6 +213,10 @@ class SpeculativeConfig:
     """Attention backend to use for the draft model. When `None`, the backend is
     automatically selected. Useful when the drafter requires a different attention
     backend (e.g. DFlash needs a non-causal-capable backend like FLASH_ATTN)."""
+    kv_cache_dtype: CacheDType | None = None
+    """KV cache dtype for the draft model. When ``None``, the draft inherits
+    the target cache dtype, except for SM70 DFlash with a quantized target,
+    which is resolved to ``auto`` during draft model loading."""
     max_model_len: int | None = Field(default=None, ge=1)
     """The maximum model length of the draft model. Used when testing the
     ability to skip speculation for some sequences."""
@@ -130,6 +228,9 @@ class SpeculativeConfig:
     """The specific revision to use for the draft model code on Hugging Face
     Hub. It can be a branch name, a tag name, or a commit id. If unspecified,
     will use the default version."""
+    index_share_for_mtp_iteration: bool | None = None
+    """Override whether MTP iterations reuse the first step's sparse indices.
+    If ``None``, use the value from the draft model's Hugging Face config."""
 
     # Advanced control
     disable_padded_drafter_batch: bool = False
@@ -137,11 +238,23 @@ class SpeculativeConfig:
     speculative input batches can contain sequences of different lengths,
     which may only be supported by certain attention backends. This currently
     only affects the EAGLE method of speculation."""
-    use_local_argmax_reduction: bool = False
+    disable_eagle_block_drop: bool = False
+    """Keep the trailing hashed prefix-cache page on an EAGLE/MTP hit.
+    Backport of vllm-project/vllm#53388. Default ``False`` matches current
+    1Cat behavior. Hybrid-model MTP pages can be thousands of tokens, so the
+    stock drop recomputes a full page on every prefix hit."""
+    use_local_argmax_reduction: bool | None = None
     """Use vocab-parallel local argmax instead of all-gathering full logits
     for draft token generation. Reduces communication from O(vocab_size) to
     O(2 * tp_size) per token. Only applies to greedy draft selection in
-    non-tree speculation."""
+    non-tree speculation. ``None`` automatically enables the SM70
+    FP16 Qwen4Exp TP4 MTP route with greedy drafts. Explicit booleans override
+    automatic selection; other routes retain full-logits selection."""
+    disable_lookahead_block_hashes: bool = False
+    """Disable lookahead block hashes for EAGLE-like speculative methods and
+    fall back to dropping the trailing prefix-cache block. Lookahead hashes
+    also cover the token after each block, so engines sharing a KV store and
+    external consumers of KV cache events must use the same setting."""
 
     # Ngram proposer configuration
     prompt_lookup_max: int | None = Field(default=None, ge=1)
@@ -150,6 +263,23 @@ class SpeculativeConfig:
     prompt_lookup_min: int | None = Field(default=None, ge=1)
     """Minimum size of ngram token window when using Ngram proposer, if
     provided. Defaults to 1."""
+    ngram_assist: bool = False
+    """Combine prompt-ngram lookup with DFlash2. At the checkpoint-native
+    width, full hits may skip the DFlash2 query and selector. If
+    ``num_speculative_tokens`` is wider than the checkpoint block, DFlash2
+    keeps its trained width and lookup may fill the extra target-verification
+    positions. Only valid with ``method='dflash'`` and a DFlash2 selector
+    capability."""
+    draft_token_map: str | None = None
+    """Path to a list of target token ids that the MTP drafter may propose
+    (FR-Spec). The drafter's shared lm_head is restricted to these rows, which
+    cuts its cost per draft token; the target still verifies with the full
+    vocabulary, so the output is unchanged. Accepts SGLang's
+    `--speculative-token-map` file (`.pt`) or a JSON list; EOS ids are always
+    included. Requires method 'mtp', an unquantized lm_head shared with the
+    target, and Model Runner V2. Backport of vllm-project/vllm#59740."""
+    draft_token_map_sha256: str | None = Field(default=None, init=False)
+    """Initialization-bound token-map identity, checked again by each worker."""
 
     # Alternative drafting strategies
     parallel_drafting: bool = False
@@ -286,6 +416,45 @@ class SpeculativeConfig:
     during rejection sampling. This comes at the cost of additional GPU memory
     usage."""
 
+    dspark_confidence_threshold: float = Field(default=0.0, ge=0.0, le=1.0)
+    """Conditional-acceptance threshold for DSpark prefix scheduling. A value
+    of zero keeps every proposed position. Positive values retain only the
+    leading positions whose calibrated confidence is at least the threshold."""
+
+    dspark_confidence_temperatures: list[float] | None = None
+    """Optional positive per-position temperatures applied to DSpark confidence
+    logits before prefix scheduling. The list must match num_speculative_tokens."""
+
+    dspark_max_verification_tokens: int | None = Field(default=None, ge=0)
+    """Optional cap on DSpark draft tokens submitted to target verification.
+    DSpark still generates the checkpoint's complete block; only a prefix is
+    scheduled, so values below the checkpoint block size remain lossless."""
+
+    sampling_policy: SpeculativeSamplingPolicy = Field(
+        default_factory=SpeculativeSamplingPolicy
+    )
+    """Per-engine proposal/rejection policy captured before worker transfer."""
+
+    sm70_dflash2: Sm70DFlash2Config = Field(default_factory=Sm70DFlash2Config)
+    """Per-engine SM70 DFlash2 verifier policy; automatic when not specified."""
+
+    def resolve_execution_policy(self) -> None:
+        """Bind sampling and enabled assistance before worker serialization."""
+        self.sampling_policy.resolve(
+            draft=self.draft_sample_method == "probabilistic",
+            vocab=True,
+            vocab_default=self.method == "mtp",
+        )
+        self.sm70_dflash2.resolve_lookup(self)
+
+    diagnostic_confidence_logits: bool = Field(default=False, init=False)
+    """Bound extra confidence output contract; only affects DSpark compilation."""
+
+    def bind_diagnostic_output(self, alignment: bool | None) -> None:
+        self.diagnostic_confidence_logits = self.method == "dspark" and bool(
+            self.dspark_confidence_threshold > 0.0 or alignment
+        )
+
     def compute_hash(self) -> str:
         """
         WARNING: Whenever a new field is added to this config,
@@ -298,7 +467,30 @@ class SpeculativeConfig:
         excluding anything before input ids/embeddings and after
         the final hidden states.
         """
-        factors: list[Any] = []
+        factors: list[Any] = [
+            ("use_local_argmax_reduction", self.use_local_argmax_reduction)
+        ]
+        if self.draft_token_map is not None:
+            factors.append(("draft_token_map_sha256", self.draft_token_map_sha256))
+        if self.method == "dspark":
+            factors.append(
+                ("diagnostic_confidence_logits", self.diagnostic_confidence_logits)
+            )
+        if self.sm70_dflash2.resolved and (
+            self.use_dflash_family() or self.sm70_dflash2.explicit_fields
+        ):
+            factors.append(("sm70_dflash2", self.sm70_dflash2.graph_options()))
+        if self.sampling_policy.sources:
+            factors.append(
+                (
+                    "sampling_policy",
+                    self.sampling_policy.compute_hash(
+                        draft=self.draft_sample_method == "probabilistic",
+                        vocab=self.method == "mtp",
+                        aux_hidden=self.use_dflash_family(),
+                    ),
+                )
+            )
         # Eagle3 and extract_hidden_states affect the computation graph because
         # they return intermediate hidden states in addition to the final hidden state.
         uses_aux_hidden_states = (
@@ -307,13 +499,21 @@ class SpeculativeConfig:
                 "eagle3",
                 "extract_hidden_states",
             )
-            or self.use_dflash()
+            or self.use_dflash_family()
             or self.use_dspark()
         )
         factors.append(uses_aux_hidden_states)
 
-        # The specific layers used also affect the computation graph
+        # Online FP8 changes the draft expert kernels and padded weight layout.
+        # Include None too: old MTP artifacts may have been compiled with FP8
+        # under the same key as FP16, before this field was hashed.
+        if self.method == "mtp":
+            factors.append(("mtp_expert_quantization", self.mtp_expert_quantization))
+
         if uses_aux_hidden_states and self.draft_model_config is not None:
+            factors.append(self.draft_model_config.compute_hash())
+
+            # The specific layers used also affect the computation graph.
             layer_ids = getattr(
                 self.draft_model_config.hf_config,
                 "eagle_aux_hidden_state_layer_ids",
@@ -329,7 +529,7 @@ class SpeculativeConfig:
                 # Convert to tuple to make it hashable
                 factors.append(tuple(layer_ids))
 
-        if self.use_dflash_ddtree() and not self.ddtree_disable_tree_verify:
+        if self.uses_tree_verification():
             factors.append(
                 (
                     "dflash_ddtree",
@@ -340,11 +540,24 @@ class SpeculativeConfig:
                 )
             )
 
+        if self.method == "mtp" and self.draft_model_config is not None:
+            factors.append(
+                getattr(
+                    self.draft_model_config.hf_config,
+                    "index_share_for_mtp_iteration",
+                    False,
+                )
+            )
+
         hash_str = safe_hash(str(factors).encode(), usedforsecurity=False).hexdigest()
         return hash_str
 
     @staticmethod
     def hf_config_override(hf_config: PretrainedConfig) -> PretrainedConfig:
+        # Configs that define their own MTP draft form rewrite themselves.
+        get_mtp_draft_config = getattr(hf_config, "get_mtp_draft_config", None)
+        if callable(get_mtp_draft_config):
+            return get_mtp_draft_config()
         initial_architecture = hf_config.architectures[0]
         if hf_config.model_type in (
             "deepseek_v3",
@@ -489,6 +702,26 @@ class SpeculativeConfig:
                 {"n_predict": n_predict, "architectures": ["Qwen3NextMTP"]}
             )
 
+        if hf_config.model_type in {"qwen4_exp", "qwen4_exp_text"}:
+            hf_config.model_type = "qwen4_exp_mtp"
+        if hf_config.model_type == "qwen4_exp_mtp":
+            text_config = get_hf_text_config(hf_config)
+            n_predict = getattr(
+                text_config,
+                "mtp_num_hidden_layers",
+                getattr(text_config, "num_nextn_predict_layers", None),
+            )
+            hf_config.update(
+                {
+                    "hc_mult": int(text_config.hc_count),
+                    "n_predict": n_predict,
+                    "architectures": ["Qwen4ExpMTP"],
+                    "index_share_for_mtp_iteration": getattr(
+                        text_config, "index_share_for_mtp_iteration", True
+                    ),
+                }
+            )
+
         if hf_config.model_type == "exaone_moe":
             hf_config.model_type = "exaone_moe_mtp"
         if hf_config.model_type == "exaone_moe_mtp":
@@ -617,7 +850,11 @@ class SpeculativeConfig:
                 if self.target_model_config is None:
                     raise ValueError("target_model_config must be present for dspark")
                 self.model = self.target_model_config.model
-                if not self.quantization:
+                # The Inkling2 drafter (`mtp.safetensors`) is BF16: it does
+                # not carry the target's NVFP4/MXFP8 experts quantization.
+                if not self.quantization and not _is_inkling2_target(
+                    self.target_model_config
+                ):
                     self.quantization = self.target_model_config.quantization
             elif self.method in ("ngram", "[ngram]"):
                 self.model = "ngram"
@@ -642,6 +879,22 @@ class SpeculativeConfig:
 
         if self.method in ("ngram", "[ngram]"):
             self.method = "ngram"
+
+        if self.ngram_assist:
+            if self.prompt_lookup_min is None and self.prompt_lookup_max is None:
+                self.prompt_lookup_min = 5
+                self.prompt_lookup_max = 5
+            elif self.prompt_lookup_min is None:
+                self.prompt_lookup_min = self.prompt_lookup_max
+            elif self.prompt_lookup_max is None:
+                self.prompt_lookup_max = self.prompt_lookup_min
+            assert self.prompt_lookup_min is not None
+            assert self.prompt_lookup_max is not None
+            if self.prompt_lookup_min > self.prompt_lookup_max:
+                raise ValueError(
+                    f"prompt_lookup_min={self.prompt_lookup_min} must "
+                    f"be <= prompt_lookup_max={self.prompt_lookup_max}"
+                )
 
         if self.method in ("ngram", "ngram_gpu"):
             # Set default values if not provided
@@ -719,8 +972,9 @@ class SpeculativeConfig:
             self.draft_parallel_config = self.target_parallel_config
 
         else:
-            self.prompt_lookup_max = 0
-            self.prompt_lookup_min = 0
+            if not self.ngram_assist:
+                self.prompt_lookup_max = 0
+                self.prompt_lookup_min = 0
 
             if self.model is not None:
                 self.draft_model_config = ModelConfig(
@@ -748,7 +1002,7 @@ class SpeculativeConfig:
                 # Automatically detect the method
                 if (
                     self.method in ("eagle", "eagle3")
-                    or self.use_dflash()
+                    or self.use_dflash_family()
                     or self.use_dspark()
                 ):
                     pass
@@ -768,8 +1022,9 @@ class SpeculativeConfig:
                     self.method = "mlp_speculator"
                 elif self.draft_model_config.hf_config.model_type in get_args(
                     MTPModelTypes
-                ):
+                ) or getattr(self.draft_model_config.hf_config, "is_mtp_draft", False):
                     self.method = "mtp"
+                    self._inherit_target_rope_for_extended_native_mtp()
                     if (
                         self.num_speculative_tokens > 1
                         and self.draft_model_config.hf_config.model_type
@@ -788,7 +1043,7 @@ class SpeculativeConfig:
                     )
 
                 # Replace hf_config for EAGLE draft_model
-                if self.method in ("eagle", "eagle3") or self.use_dflash():
+                if self.method in ("eagle", "eagle3") or self.use_dflash_family():
                     from vllm.transformers_utils.configs.eagle import EAGLEConfig
                     from vllm.transformers_utils.configs.speculators import (
                         SpeculatorsConfig,
@@ -800,7 +1055,9 @@ class SpeculativeConfig:
                     ):
                         pass
                     else:
-                        eagle_method = "dflash" if self.use_dflash() else self.method
+                        eagle_method = (
+                            "dflash" if self.use_dflash_family() else self.method
+                        )
                         eagle_config = EAGLEConfig(
                             self.draft_model_config.hf_config,
                             method=eagle_method,
@@ -809,13 +1066,18 @@ class SpeculativeConfig:
                         self.draft_model_config.hf_config = eagle_config
                         self.update_arch_()
 
-                if self.use_dspark():
+                if self.use_dspark() and not _is_inkling2_draft(
+                    self.draft_model_config.hf_config
+                ):
                     draft_hf_config = self.draft_model_config.hf_config
-                    draft_hf_config.model_type = "deepseek_v4"
-                    draft_hf_config.architectures = ["DSparkDraftModel"]
+                    if draft_hf_config.model_type == "deepseek_v41_text":
+                        draft_hf_config.architectures = ["DSparkDeepseekV41ForCausalLM"]
+                    else:
+                        draft_hf_config.model_type = "deepseek_v4"
+                        draft_hf_config.architectures = ["DSparkDraftModel"]
                     self.update_arch_()
 
-                if self.use_dflash() or self.use_dspark():
+                if self.use_dflash_family() or self.use_dspark():
                     self.parallel_drafting = True
 
                 if self.num_speculative_tokens is not None and hasattr(
@@ -842,6 +1104,18 @@ class SpeculativeConfig:
                             f" must be divisible by {n_predict=}"
                         )
 
+                if self.num_speculative_tokens is None and self.use_dflash():
+                    native_draft_tokens = _get_dflash2_checkpoint_draft_tokens(
+                        self.draft_model_config.hf_config
+                    )
+                    if native_draft_tokens is not None:
+                        self.num_speculative_tokens = native_draft_tokens
+                        logger.info_once(
+                            "Defaulting DFlash2 num_speculative_tokens to %d "
+                            "from checkpoint block_size.",
+                            native_draft_tokens,
+                        )
+
                 if self.num_speculative_tokens is None:
                     raise ValueError(
                         "A speculative model was provided, but "
@@ -864,6 +1138,33 @@ class SpeculativeConfig:
                             f"{self.num_speculative_tokens}. Smaller values "
                             "produce incorrect output."
                         )
+                    if (
+                        self.dspark_max_verification_tokens is not None
+                        and self.dspark_max_verification_tokens
+                        > self.num_speculative_tokens
+                    ):
+                        raise ValueError(
+                            "dspark_max_verification_tokens must be <= "
+                            f"num_speculative_tokens ({self.num_speculative_tokens}); "
+                            f"got {self.dspark_max_verification_tokens}."
+                        )
+                    temperatures = self.dspark_confidence_temperatures
+                    if temperatures is not None:
+                        if len(temperatures) != self.num_speculative_tokens:
+                            raise ValueError(
+                                "dspark_confidence_temperatures must have length "
+                                f"{self.num_speculative_tokens}; got {temperatures}."
+                            )
+                        if not all(
+                            math.isfinite(value) and value > 0.0
+                            for value in temperatures
+                        ):
+                            raise ValueError(
+                                "dspark_confidence_temperatures entries must be "
+                                f"finite and positive; got {temperatures}."
+                            )
+                    if not _is_inkling2_draft(self.draft_model_config.hf_config):
+                        self._verify_dspark_final_stage_ownership()
 
                 if self.use_dflash_ddtree() and self.ddtree_budget is None:
                     self.ddtree_budget = self.num_speculative_tokens
@@ -876,6 +1177,28 @@ class SpeculativeConfig:
                     )
                 )
 
+                if self.method == "mtp" and match_target_rope_scaling(
+                    self.target_model_config, self.draft_model_config
+                ):
+                    # The draft now covers the target's extended positions.
+                    self.draft_model_config.max_model_len = max(
+                        self.draft_model_config.max_model_len,
+                        self.target_model_config.max_model_len,
+                    )
+                if self.method == "dspark" and (
+                    __import__("os").environ.get("VLLM_V41_PACKED_KV", "0") == "1"
+                    or getattr(
+                        self.target_model_config.hf_text_config, "model_type", None
+                    )
+                    == "deepseek_v41_text"
+                ):
+                    # V4.1 DSpark attends only its sliding window and rotates
+                    # RoPE on the fly past its table: it covers the target length
+                    # (without this, requests past its 16K table get no drafts).
+                    self.draft_model_config.max_model_len = max(
+                        self.draft_model_config.max_model_len,
+                        self.target_model_config.max_model_len,
+                    )
                 self.draft_model_config.max_model_len = (
                     SpeculativeConfig._maybe_override_draft_max_model_len(
                         self.max_model_len,
@@ -886,16 +1209,173 @@ class SpeculativeConfig:
 
                 self.draft_parallel_config = (
                     SpeculativeConfig.create_draft_parallel_config(
-                        self.target_parallel_config, self.draft_tensor_parallel_size
+                        self.target_parallel_config,
+                        self.draft_tensor_parallel_size,
+                        # MRV2 constructs complete DFlash/DSpark drafters on the
+                        # target model's final PP rank. They are local to that
+                        # stage rather than partitioned across target PP ranks.
+                        speculative_draft_pipeline_parallel_size=(
+                            1 if self.use_dspark() or self.use_dflash() else None
+                        ),
                     )
                 )
+
+        if self.index_share_for_mtp_iteration is not None:
+            if self.method != "mtp" or self.draft_model_config is None:
+                raise ValueError(
+                    "index_share_for_mtp_iteration is only supported with method='mtp'"
+                )
+            self.draft_model_config.hf_config.index_share_for_mtp_iteration = (
+                self.index_share_for_mtp_iteration
+            )
+        self._resolve_local_argmax_reduction()
         return self
+
+    def _resolve_local_argmax_reduction(self) -> None:
+        if self.use_local_argmax_reduction is not None:
+            return
+        import torch
+
+        from vllm.platforms import current_platform
+
+        draft_config = self.draft_model_config
+        self.use_local_argmax_reduction = bool(
+            self.method == "mtp"
+            and self.draft_sample_method == "greedy"
+            and not self.parallel_drafting
+            and draft_config is not None
+            and draft_config.hf_config.architectures == ["Qwen4ExpMTP"]
+            and draft_config.dtype == torch.float16
+            and self.draft_parallel_config.tensor_parallel_size in (2, 4)
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability((7, 0))
+        )
+
+    def _verify_dspark_final_stage_ownership(self) -> None:
+        """Validate the layer contract for a final-stage-local drafter."""
+        from vllm.distributed.utils import get_pp_indices
+
+        pp_size = self.target_parallel_config.pipeline_parallel_size
+        num_layers = self.target_model_config.get_total_num_hidden_layers()
+        last_start, last_end = get_pp_indices(
+            num_layers,
+            pp_size - 1,
+            pp_size,
+            partition=self.target_parallel_config.communication.pp_layer_partition,
+        )
+        layer_ids = tuple(
+            getattr(
+                self.draft_model_config.hf_config,
+                "dspark_target_layer_ids",
+                (),
+            )
+        )
+        outside_last_stage = [
+            layer_id for layer_id in layer_ids if not last_start <= layer_id < last_end
+        ]
+        if not layer_ids or outside_last_stage:
+            raise ValueError(
+                "DSpark's final-stage-local drafter requires every "
+                "dspark_target_layer_id to belong to the final target pipeline "
+                f"stage [{last_start}, {last_end}); got {layer_ids}. Adjust "
+                "VLLM_PP_LAYER_PARTITION or the DSpark layer contract."
+            )
+
+    def _inherit_target_rope_for_extended_native_mtp(self) -> None:
+        """Validate and inherit target YaRN for an extended native drafter."""
+        if (
+            self.method != "mtp"
+            or self.max_model_len is None
+            or self.target_model_config is None
+            or self.draft_model_config is None
+            or self.model != self.target_model_config.model
+        ):
+            return
+
+        draft_text_config = get_hf_text_config(self.draft_model_config.hf_config)
+        draft_native_limit = getattr(draft_text_config, "max_position_embeddings", None)
+        if draft_native_limit is None or self.max_model_len <= draft_native_limit:
+            return
+
+        target_text_config = get_hf_text_config(self.target_model_config.hf_config)
+        rope_parameters = getattr(target_text_config, "rope_parameters", None)
+        # A checkpoint may already carry valid scaling (including non-YaRN
+        # scaling). Preserve it when both models agree and its derived limit
+        # covers the request. Only missing extensions need target inheritance.
+        if (
+            getattr(draft_text_config, "rope_parameters", None) == rope_parameters
+            and self.max_model_len <= self.draft_model_config.get_and_verify_max_len(-1)
+        ):
+            return
+        if (
+            not isinstance(rope_parameters, dict)
+            or rope_parameters.get("rope_type") != "yarn"
+        ):
+            raise ValueError(
+                "Extending native MTP beyond max_position_embeddings requires "
+                "explicit target YaRN rope_parameters; got "
+                f"{rope_parameters!r}."
+            )
+
+        original_limit = rope_parameters.get("original_max_position_embeddings")
+        factor = rope_parameters.get("factor")
+        try:
+            if original_limit is None or factor is None:
+                raise TypeError("YaRN original limit and factor must be present")
+            original_limit_value = float(original_limit)
+            factor_value = float(factor)
+            draft_native_limit_value = float(draft_native_limit)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(
+                "Native MTP YaRN extension requires numeric "
+                "original_max_position_embeddings and factor."
+            ) from error
+
+        if (
+            not math.isfinite(original_limit_value)
+            or not math.isfinite(factor_value)
+            or original_limit_value <= 0
+            or factor_value <= 1
+            or original_limit_value != draft_native_limit_value
+        ):
+            raise ValueError(
+                "Native MTP YaRN extension requires the target's positive "
+                "original_max_position_embeddings to match the drafter's "
+                "native max_position_embeddings and factor to be greater "
+                f"than one; got original={original_limit!r}, "
+                f"native={draft_native_limit!r}, factor={factor!r}."
+            )
+
+        scaled_limit = original_limit_value * factor_value
+        if not math.isfinite(scaled_limit):
+            raise ValueError(
+                "Native MTP YaRN extension requires a finite scaled limit."
+            )
+        validated_yarn_limit = int(scaled_limit)
+        validated_limit = min(
+            validated_yarn_limit,
+            self.target_model_config.max_model_len,
+        )
+        if self.max_model_len > validated_limit:
+            raise ValueError(
+                f"Native MTP max_model_len={self.max_model_len} exceeds the "
+                f"validated target YaRN limit={validated_limit}."
+            )
+
+        draft_text_config.rope_parameters = copy.deepcopy(rope_parameters)
+        logger.info(
+            "Extended native MTP context from %s to %s with validated target "
+            "YaRN parameters (factor=%s).",
+            draft_native_limit,
+            self.max_model_len,
+            factor,
+        )
 
     def _validate_suffix_decoding(self):
         if not has_arctic_inference():
             raise ImportError(
                 "Arctic Inference is required for suffix decoding. "
-                "Install via `pip install arctic-inference==0.1.1`."
+                "Install via `pip install arctic-inference==0.2.0`."
             )
         if self.num_speculative_tokens is None:
             # Suffix decoding decides the actual number of speculative tokens
@@ -1029,13 +1509,19 @@ class SpeculativeConfig:
     def create_draft_parallel_config(
         target_parallel_config: ParallelConfig,
         speculative_draft_tensor_parallel_size: int,
+        speculative_draft_pipeline_parallel_size: int | None = None,
     ) -> ParallelConfig:
         """Create a parallel config for use by the draft worker.
 
-        This is mostly a copy of the target parallel config, except the tp_size.
+        This is mostly a copy of the target parallel config, except the draft
+        tensor size and, for final-stage-local drafters, pipeline size.
         """
         draft_parallel_config = ParallelConfig(
-            pipeline_parallel_size=target_parallel_config.pipeline_parallel_size,
+            pipeline_parallel_size=(
+                target_parallel_config.pipeline_parallel_size
+                if speculative_draft_pipeline_parallel_size is None
+                else speculative_draft_pipeline_parallel_size
+            ),
             tensor_parallel_size=speculative_draft_tensor_parallel_size,
             distributed_executor_backend=target_parallel_config.distributed_executor_backend,
             max_parallel_loading_workers=target_parallel_config.max_parallel_loading_workers,
@@ -1075,6 +1561,21 @@ class SpeculativeConfig:
                 "Expected num_speculative_tokens to be greater "
                 f"than zero ({self.num_speculative_tokens})."
             )
+        if self.draft_token_map is not None and self.method != "mtp":
+            raise ValueError(
+                f"draft_token_map requires method 'mtp', got {self.method!r}."
+            )
+        if self.draft_token_map is not None and self.draft_token_map_sha256 is None:
+            self.draft_token_map_sha256 = hashlib.sha256(
+                Path(self.draft_token_map).read_bytes()
+            ).hexdigest()
+        if self.ngram_assist:
+            if not self.use_dflash():
+                raise ValueError("ngram_assist is only supported with method='dflash'.")
+            draft_hf_config = getattr(self.draft_model_config, "hf_config", None)
+            dflash_config = getattr(draft_hf_config, "dflash_config", None) or {}
+            if int(dflash_config.get("selector_top_k", 0) or 0) <= 0:
+                raise ValueError("ngram_assist requires DFlash2 selector capability.")
         if self.use_dflash_ddtree():
             if self.ddtree_budget is None:
                 self.ddtree_budget = self.num_speculative_tokens
@@ -1087,6 +1588,7 @@ class SpeculativeConfig:
                     "dflash_ddtree tree verification is enabled."
                 )
 
+        self._verify_mtp_expert_quantization()
         if self.rejection_sample_method == "synthetic":
             # Consolidate to per-position rates
             self.synthetic_acceptance_rates = self._resolve_synthetic_acceptance_rates(
@@ -1112,6 +1614,23 @@ class SpeculativeConfig:
         self.verify_equal_vocab_size_if_draft_model()
         return self
 
+    def _verify_mtp_expert_quantization(self):
+        if self.mtp_expert_quantization is None:
+            return
+        from vllm.platforms import current_platform
+
+        if not current_platform.is_cuda() or not current_platform.is_device_capability(
+            (7, 0)
+        ):
+            raise ValueError("mtp_expert_quantization currently requires CUDA SM70")
+        hf_config = getattr(self.draft_model_config, "hf_config", None)
+        if self.method != "mtp" or getattr(hf_config, "architectures", []) != [
+            "Qwen4ExpMTP"
+        ]:
+            raise ValueError("mtp_expert_quantization currently requires Qwen4Exp MTP")
+        if self.rejection_sample_method != "standard":
+            raise ValueError("FP8 MTP requires standard rejection sampling")
+
     def verify_equal_vocab_size_if_draft_model(self):
         if (
             self.method == "draft_model"
@@ -1135,6 +1654,12 @@ class SpeculativeConfig:
         Calculate the maximum number of new slots that might be added to the batch
         when drafting.
         """
+        if self.use_dflash():
+            # MRV2 DFlash uses one bonus query followed by K mask queries. The
+            # scheduler already owns the target query slot, so K more slots
+            # must be available to the drafter.
+            return self.num_speculative_tokens
+
         slots_per_req = 0  # for serial non-draft-model methods, no change needed
         if self.parallel_drafting:
             # For parallel drafting, we need one new slot per 'masked' token
@@ -1144,6 +1669,19 @@ class SpeculativeConfig:
             # Since we do not slice the draft tokens
             slots_per_req += 1
         return slots_per_req
+
+    @property
+    def max_num_new_target_slots_for_drafting(self) -> int:
+        """Return extra slots inserted into the target runner's input batch.
+
+        MRV2 DFlash builds its K+1 query batch in a separate ``InputBuffers``
+        instance. Its K draft slots therefore consume draft-runner capacity,
+        not the target scheduler's prefill budget. Other proposers retain the
+        existing shared-batch accounting.
+        """
+        if self.use_dflash():
+            return 0
+        return self.max_num_new_slots_for_drafting
 
     def use_gemma4_mtp(self) -> bool:
         return (
@@ -1161,25 +1699,67 @@ class SpeculativeConfig:
             == "step3p5_mtp"
         )
 
+    def use_qwen4_exp_mtp(self) -> bool:
+        """Return whether Qwen4Exp needs its dedicated proposer."""
+        return (
+            self.method == "mtp"
+            and self.draft_model_config is not None
+            and getattr(self.draft_model_config.hf_config, "model_type", None)
+            == "qwen4_exp_mtp"
+        )
+
     def use_eagle(self) -> bool:
         return (
             self.method in ("eagle", "eagle3", "mtp")
-            or self.use_dflash()
+            or self.use_dflash_family()
             or self.use_dspark()
         )
 
+    def use_eagle_kv_cache(self) -> bool:
+        """Whether prefix hits need Eagle's final target-block recompute."""
+        # MRV2 DFlash caches its projected draft context KV alongside the
+        # target KV. It only needs target hidden states for the uncached suffix,
+        # so dropping an additional target block is both unnecessary and can
+        # eliminate all prefix hits when hybrid page unification makes blocks
+        # large. Keep DDTree and DSpark on their established V1 semantics.
+        # disable_eagle_block_drop is the #53388 opt-in: keep the trailing
+        # hashed page (hybrid-model MTP pages can be 2048+ tokens).
+        return (
+            self.use_eagle()
+            and not self.use_dflash()
+            and not self.disable_eagle_block_drop
+        )
+
+    def use_multi_module_mtp(self) -> bool:
+        if self.method != "mtp" or self.draft_model_config is None:
+            return False
+        num_mtp_layers = getattr(
+            self.draft_model_config.hf_config, "num_nextn_predict_layers", 1
+        )
+        return min(num_mtp_layers, self.num_speculative_tokens) > 1
+
     def use_dflash(self) -> bool:
-        return self.method in get_args(DFlashModelTypes)
+        return self.method == "dflash"
 
     def use_dflash_ddtree(self) -> bool:
         return self.method == "dflash_ddtree"
 
+    def use_dflash_family(self) -> bool:
+        return self.use_dflash() or self.use_dflash_ddtree()
+
     def use_dspark(self) -> bool:
         return self.method == "dspark"
 
+    def uses_tree_verification(self) -> bool:
+        return self.use_dflash_ddtree() and not self.ddtree_disable_tree_verify
+
+    def supports_pp_row_retention(self) -> bool:
+        """Incremental GPU drafting and tree-path acceptance need other state."""
+        return not (self.use_ngram_gpu() or self.use_dflash_ddtree())
+
     def num_speculative_state_tokens(self) -> int:
         num_spec_tokens = self.num_speculative_tokens or 0
-        if self.use_dflash_ddtree() and not self.ddtree_disable_tree_verify:
+        if self.uses_tree_verification():
             return max(num_spec_tokens, self.ddtree_budget or num_spec_tokens)
         return num_spec_tokens
 

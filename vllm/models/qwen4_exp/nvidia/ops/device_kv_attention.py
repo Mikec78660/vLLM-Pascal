@@ -17,6 +17,41 @@ logger = init_logger(__name__)
 _WORKSPACES: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
+def _history_workspace(device, width, rows):
+    key = (device, width, rows)
+    if key in _WORKSPACES:
+        return _WORKSPACES[key]
+    # Reuse any existing workspace for the same (device, width) that already
+    # satisfies `existing_rows >= rows` (e.g., prefill PREFILL_ROWS=32 reusing
+    # the 64-row decode workspace instead of allocating a redundant 12.5 MiB copy).
+    best_existing = None
+    best_rows = None
+    for (dev, w, existing_rows), ws in _WORKSPACES.items():
+        if dev == device and w == width and existing_rows >= rows:
+            if best_rows is None or existing_rows < best_rows:
+                best_rows = existing_rows
+                best_existing = ws
+    if best_existing is not None:
+        return best_existing
+    reference_elements = max(
+        m * 12 * _attention_profile(m, width)[2] for m in range(1, 21)
+    )
+    native_elements = rows * 12 * ((width + 63) // 64)
+    _WORKSPACES[key] = (
+        torch.empty(
+            max(reference_elements, native_elements) * 256,
+            dtype=torch.float32,
+            device=device,
+        ),
+        torch.empty(
+            max(reference_elements, 2 * native_elements),
+            dtype=torch.float32,
+            device=device,
+        ),
+    )
+    return _WORKSPACES[key]
+
+
 def initialize_device_history_attention(state, enabled: bool | None) -> None:
     cfg = get_current_vllm_config_or_none()
     if enabled is None:
@@ -24,8 +59,9 @@ def initialize_device_history_attention(state, enabled: bool | None) -> None:
     reason = None
     if not enabled:
         reason = "user_override"
-    elif getattr(state, "is_speculative_draft", False) or (
-        cfg and cfg.is_speculative_draft
+    elif state.device_reference and (
+        getattr(state, "is_speculative_draft", False)
+        or (cfg and cfg.is_speculative_draft)
     ):
         reason = "speculative_draft_unqualified"
     elif not state.device_reference and not cfg_allows_host_native(cfg):
@@ -44,6 +80,12 @@ def initialize_device_history_attention(state, enabled: bool | None) -> None:
                 torch.ops.vllm_sm70_qsa_device, "run_hot"
             ):
                 reason = "native_hot_cache_unavailable"
+            elif (
+                not state.device_reference
+                and getattr(state, "hot_fp8", False)
+                and not hasattr(torch.ops.vllm_sm70_qsa_device, "run_hot_fp8")
+            ):
+                reason = "native_encoded_hot_cache_unavailable"
     state.device_history_reason = reason
     # Host-authoritative history: resolve selected pages into the protected
     # hot cache, then read hot tokens on device and the rest from mapped host.
@@ -51,34 +93,24 @@ def initialize_device_history_attention(state, enabled: bool | None) -> None:
     state.device_history_workspace = None
     if reason is not None:
         return
-    key = (state.history.device, state.width, getattr(state, "resolve_rows", 20))
-    if key not in _WORKSPACES:
-        # The protected launch policy uses 16-column tiles and up to 64 splits,
-        # including at short widths. Bound all admitted M values before capture.
-        reference_elements = max(
-            rows * 6 * _attention_profile(rows, state.width)[2] for rows in range(1, 21)
-        )
-        native_rows = max(20, getattr(state, "resolve_rows", 20))
-        native_elements = native_rows * 6 * ((state.width + 63) // 64)
-        # Native split states contain both a maximum and a denominator. Keep
-        # enough room for the arithmetic-preserving diagnostic reference too.
-        _WORKSPACES[key] = (
-            torch.empty(
-                max(reference_elements, native_elements) * 256,
-                dtype=torch.float32,
-                device=state.history.device,
-            ),
-            torch.empty(
-                max(reference_elements, 2 * native_elements),
-                dtype=torch.float32,
-                device=state.history.device,
-            ),
-        )
-    state.device_history_workspace = _WORKSPACES[key]
+    state.device_history_workspace = _history_workspace(
+        state.history.device, state.width, max(20, getattr(state, "resolve_rows", 20))
+    )
 
 
-# Rows per native launch over staged prefill history (the op's maximum).
-PREFILL_ROWS = 64
+# Prefill tiles share the ordinary 32-row history workspace.
+PREFILL_ROWS = 32
+
+
+def host_history_stage_copy():
+    """Bind the native host-copy helper independently of decode admission."""
+    if not current_platform.is_device_capability(70):
+        return None
+    try:
+        importlib.import_module("vllm._sm70_qsa_device_C")
+    except ImportError:
+        return None
+    return getattr(torch.ops.vllm_sm70_qsa_device, "stage_host_run", None)
 
 
 def prefill_history_workspace(state):
@@ -93,16 +125,11 @@ def prefill_history_workspace(state):
         importlib.import_module("vllm._sm70_qsa_device_C")
     except ImportError:
         return None
-    key = (state.history.device, state.width, "prefill")
-    if key not in _WORKSPACES:
-        elements = PREFILL_ROWS * 6 * ((state.width + 63) // 64)
-        _WORKSPACES[key] = (
-            torch.empty(
-                elements * 256, dtype=torch.float32, device=state.history.device
-            ),
-            torch.empty(2 * elements, dtype=torch.float32, device=state.history.device),
-        )
-    return _WORKSPACES[key]
+    # Native attention uses the same independent per-row split states in
+    # prefill and decode. Owners execute serially on the model stream, so the
+    # ordinary 32-row history workspace can serve both phases without retaining
+    # a separate 64-row prefill allocation.
+    return _history_workspace(state.history.device, state.width, PREFILL_ROWS)
 
 
 def cfg_allows_host_native(cfg) -> bool:
@@ -110,7 +137,7 @@ def cfg_allows_host_native(cfg) -> bool:
 
 
 def device_history_attention(
-    query, state, indices, table, requests, positions, lengths, out, gate
+    query, state, indices, table, requests, positions, lengths, out, gate, lse=None
 ):
     workspace = state.device_history_workspace
     if workspace is None:
@@ -123,9 +150,11 @@ def device_history_attention(
     if not (
         query.dtype == torch.float16
         and 0 < query.shape[0] <= rows_limit
-        and query.shape[1:] == (6, 256)
+        and query.shape[1] > 0
+        and query.shape[1] % 6 == 0
+        and query.shape[2] == 256
     ):
-        state.device_history_reason = "requires_M1_resolve_rows_H6_D256"
+        state.device_history_reason = "requires_M1_resolve_rows_H6x_D256"
         return False
     if (
         query.data_ptr() % 16
@@ -153,25 +182,61 @@ def device_history_attention(
     gate = gate.view_as(query) if gate is not None else None
     if hot:
         resolved = state.resolve_hot(indices, table, requests, positions, lengths)
-        torch.ops.vllm_sm70_qsa_device.run_hot(
-            query,
-            state.history,
-            state.scales,
-            indices,
-            table,
-            requests,
-            positions,
-            lengths,
-            out,
-            gate,
-            *workspace,
-            state.hot_values,
-            resolved,
-        )
+        page_slots = getattr(state, "page_slots", None)
+        tags = getattr(state, "tags", None)
+        if getattr(state, "hot_fp8", False):
+            hot_tiles = (
+                3
+                if (query.shape[0] >= 16 and indices.shape[1] >= 1024)
+                else (2 if query.shape[0] >= 32 else 1)
+            )
+            torch.ops.vllm_sm70_qsa_device.run_hot_fp8(
+                query,
+                state.history,
+                state.scales,
+                indices,
+                table,
+                requests,
+                positions,
+                lengths,
+                out,
+                gate,
+                *workspace,
+                state.hot_values,
+                resolved,
+                state.hot_scales,
+                hot_tiles,
+                page_slots,
+                tags,
+                lse,
+            )
+        else:
+            torch.ops.vllm_sm70_qsa_device.run_hot(
+                query,
+                state.history,
+                state.scales,
+                indices,
+                table,
+                requests,
+                positions,
+                lengths,
+                out,
+                gate,
+                *workspace,
+                state.hot_values,
+                resolved,
+                1,
+                page_slots,
+                tags,
+                lse,
+            )
         state.device_history_reason = None
         logger.info_once(
             "Using SM70 native QSA attention over host history with a device "
-            "hot cache (FP32 PV)"
+            "hot cache (%s storage, FP32 PV)",
+            ("INT8" if getattr(state, "int8", False) else "E4M3")
+            if getattr(state, "hot_fp8", False)
+            else "FP16",
         )
         return True
     torch.ops.vllm_sm70_qsa_device.run(
@@ -186,6 +251,7 @@ def device_history_attention(
         out,
         gate,
         *workspace,
+        lse,
     )
     state.device_history_reason = None
     logger.info_once("Using SM70 native QSA device-history attention (FP32 PV)")
@@ -273,7 +339,10 @@ def _direct_history_triton(
         HISTORY_POSITIONS=positions,
         HISTORY_LENGTHS=lengths,
         DEVICE_HISTORY=True,
-        HISTORY_E4M3=state.fp8,
+        HISTORY_E4M3=getattr(
+            state, "e4m3", state.fp8 and not getattr(state, "int8", False)
+        ),
+        HISTORY_INT8=getattr(state, "int8", False),
         num_warps=warps,
         num_stages=2,
     )

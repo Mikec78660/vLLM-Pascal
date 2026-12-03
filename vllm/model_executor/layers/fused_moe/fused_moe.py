@@ -12,6 +12,7 @@ import torch
 import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
+from vllm.config.sm70_moe import unquantized_moe_policy
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import (
     MoEActivation,
@@ -24,6 +25,19 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
+)
+from vllm.model_executor.layers.fused_moe.sm70.mtp_config import (
+    _SM70_MTP_MOE_MAX_M,
+    _get_sm70_mtp_moe_decode_config,
+)
+from vllm.model_executor.layers.fused_moe.sm70.mtp_config import (
+    force_sm70_mtp_moe_legacy_config as force_sm70_mtp_moe_legacy_config,
+)
+from vllm.model_executor.layers.fused_moe.sm70.mtp_projection import (
+    _sm70_mtp_moe_fp16_shape_supported as _sm70_mtp_moe_fp16_shape_supported,
+)
+from vllm.model_executor.layers.fused_moe.sm70.mtp_projection import (
+    try_mtp_fp16_projection,
 )
 from vllm.model_executor.layers.fused_moe.utils import (
     moe_kernel_quantize_input,
@@ -289,7 +303,7 @@ def fused_moe_kernel_gptq_awq(
     tl.store(c_ptrs, accumulator, mask=c_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["EM"])
 def fused_moe_kernel(
     # Pointers to matrices
     a_ptr,
@@ -844,6 +858,31 @@ def dispatch_fused_moe_kernel(
     M = A.size(0)
     num_tokens = M * top_k
 
+    if try_mtp_fp16_projection(
+        A,
+        B,
+        C,
+        A_scale,
+        B_scale,
+        B_zp,
+        topk_weights,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        mul_routed_weight,
+        top_k,
+        config,
+        compute_type,
+        use_fp8_w8a8,
+        use_int8_w8a8,
+        use_int8_w8a16,
+        use_int4_w4a16,
+        per_channel_quant,
+        block_shape,
+        B_bias,
+    ):
+        return
+
     if (use_int8_w8a16 or use_int4_w4a16) and (
         block_shape is not None and block_shape[1] > 0
     ):
@@ -1251,7 +1290,7 @@ def get_default_config(
         else:
             config = {"BLOCK_SIZE_M": 64, "GROUP_SIZE_M": 1, "SPLIT_K": 1}
     elif (
-        envs.VLLM_SM70_UNQUANTIZED_MOE_0DOT3_CONFIG
+        unquantized_moe_policy().value("legacy_tiles")
         and dtype is None
         and block_shape is None
         and current_platform.is_cuda()
@@ -1262,7 +1301,11 @@ def get_default_config(
         # upstream's larger small-batch tiles are poor for single-token SM70
         # decode, which is the FP8-MoE-dequant fallback route used by the
         # old 35B-FP8 baseline.
-        if M <= E:
+        sm70_mtp_config = _get_sm70_mtp_moe_decode_config(M, E, N, K, topk)
+        if sm70_mtp_config is not None:
+            config = sm70_mtp_config
+            logger.info_once(f"Using tuned exact-shape SM70 MTP MoE config: {config}")
+        elif M <= E:
             config = {
                 "BLOCK_SIZE_M": 16,
                 "BLOCK_SIZE_N": 32,
@@ -1278,9 +1321,7 @@ def get_default_config(
                 "GROUP_SIZE_M": 8,
                 "SPLIT_K": 1,
             }
-        logger.info_once(
-            f"Using SM70 0.0.3 unquantized MoE default config: {config}"
-        )
+        logger.info_once(f"Using SM70 0.0.3 unquantized MoE default config: {config}")
     else:
         # General defaults for bf16/fp16 and fp8 per-tensor.
         # Tile sizes scale with batch: small batches are memory-bound
@@ -1471,9 +1512,17 @@ def _prepare_expert_assignment(
     # activates only a small fraction of total experts
     # Skips moe_align_block_size and activates the `sorted_token_ids is None`
     # path of the fused_moe_kernel kernel
+    # The exact SM70 MTP expert kernel (the only BLOCK_SIZE_M=2 tile) reads
+    # one route per CTA, so it keeps the naive assignment at every draft batch.
+    sm70_mtp_routes = (
+        config.get("BLOCK_SIZE_M") == 2
+        and global_num_experts == 512
+        and top_k_num == 10
+        and num_tokens <= _SM70_MTP_MOE_MAX_M
+    )
     naive_block_assignment = (
         expert_map is None
-        and num_tokens * top_k_num * 4 <= global_num_experts
+        and (num_tokens * top_k_num * 4 <= global_num_experts or sm70_mtp_routes)
         and not (
             (use_int8_w8a16 or use_int4_w4a16)
             and block_shape is not None

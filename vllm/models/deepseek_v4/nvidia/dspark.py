@@ -16,7 +16,9 @@ import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config.sm70_sparse import Sm70SparseConfig, sparse_policy
 from vllm.distributed import (
+    get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
@@ -71,10 +73,45 @@ class DSparkMarkovHead(nn.Module):
         return self.markov_w2(markov_embed)
 
 
+class DSparkConfidenceHead(nn.Module):
+    """Replicated FP32 conditional-acceptance predictor."""
+
+    def __init__(self, input_size: int, prefix: str) -> None:
+        super().__init__()
+        # The checkpoint tensor is BF16, but the official implementation keeps
+        # this projection and its input in FP32 for calibration accuracy.
+        self.proj = ReplicatedLinear(
+            input_size,
+            1,
+            bias=False,
+            params_dtype=torch.float32,
+            quant_config=None,
+            return_bias=False,
+            prefix=maybe_prefix(prefix, "proj"),
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        markov_embeds: torch.Tensor,
+    ) -> torch.Tensor:
+        features = torch.cat((hidden_states.float(), markov_embeds.float()), dim=-1)
+        return self.proj(features).squeeze(-1)
+
+
 class DSparkDeepseekV4Model(nn.Module):
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        use_confidence_head: bool = False,
+    ) -> None:
         super().__init__()
         assert vllm_config.speculative_config is not None
+        # Context KV is precomputed outside the forward context, so the drafter
+        # keeps its engine's sparse policy instead of looking it up per call.
+        self._sparse_policy = sparse_policy(vllm_config)
         config = vllm_config.speculative_config.draft_model_config.hf_config
         self.config = config
         self.hidden_size = config.hidden_size
@@ -101,12 +138,14 @@ class DSparkDeepseekV4Model(nn.Module):
         )
         self.main_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         # DSpark's target aux streams can reach O(1e4) before main_proj. The
-        # SM70 W8A16 kernel writes FP16, so the otherwise valid projection can
-        # overflow before the following RMSNorm. A power-of-two input scale is
-        # exact in FP16 and RMSNorm removes it; 2^-6 leaves ample headroom while
-        # preserving the FP32-reference normalized result.
+        # W8A16 kernels on Volta and Turing (TurboMind, Marlin) write FP16, so
+        # the otherwise valid projection can overflow before the following
+        # RMSNorm. A power-of-two input scale is exact in FP16 and RMSNorm
+        # removes it; 2^-6 leaves ample headroom while preserving the
+        # FP32-reference normalized result. On Turing without it, DSpark's
+        # draft acceptance fell to about 6 %.
         self.main_proj_input_scale = (
-            2.0**-6 if current_platform.is_device_capability((7, 0)) else 1.0
+            2.0**-6 if current_platform.is_device_capability_family(70) else 1.0
         )
 
         self.topk_indices_buffer = torch.empty(
@@ -147,6 +186,14 @@ class DSparkDeepseekV4Model(nn.Module):
             config.dspark_markov_rank,
             prefix=maybe_prefix(prefix, "markov_head"),
         )
+        self.confidence_head = (
+            DSparkConfidenceHead(
+                config.hidden_size + config.dspark_markov_rank,
+                prefix=maybe_prefix(prefix, "confidence_head"),
+            )
+            if use_confidence_head
+            else None
+        )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -173,7 +220,9 @@ class DSparkDeepseekV4Model(nn.Module):
             qr_kv, _ = attn.fused_wqa_wkv(main_x)
             kv = attn.kv_norm(qr_kv[..., attn.q_lora_rank :]).contiguous()
             if slot_mapping is not None:
-                _insert_context_kv(attn, kv, context_positions, slot_mapping)
+                _insert_context_kv(
+                    attn, kv, context_positions, slot_mapping, self._sparse_policy
+                )
 
     def forward(
         self,
@@ -214,6 +263,7 @@ def _insert_context_kv(
     kv: torch.Tensor,
     positions: torch.Tensor,
     slot_mapping: torch.Tensor,
+    policy: Sm70SparseConfig | None,
 ) -> None:
     mla = attn.mla_attn
     cache_layer = mla.swa_cache_layer
@@ -223,7 +273,7 @@ def _insert_context_kv(
         dtype=kv.dtype,
         device=kv.device,
     )
-    if current_platform.is_device_capability((7, 0)):
+    if current_platform.is_device_capability_family(70):
         from vllm.models.deepseek_v4.sm70.qnorm_rope_kv_fp8_insert import (
             sm70_qnorm_rope_kv_fp8_insert,
         )
@@ -237,6 +287,7 @@ def _insert_context_kv(
             attn.rotary_emb.cos_sin_cache,
             attn.eps,
             cache_layer.block_size,
+            policy=policy,
         )
         return
 
@@ -263,8 +314,15 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
         assert vllm_config.speculative_config is not None
         self.draft_model_config = vllm_config.speculative_config.draft_model_config
         self.config = self.draft_model_config.hf_config
+        speculative_config = vllm_config.speculative_config
+        self._confidence_head_required = bool(
+            speculative_config.diagnostic_confidence_logits
+        )
+        self._confidence_head_loaded = False
         self.model = DSparkDeepseekV4Model(
-            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
+            vllm_config=vllm_config,
+            prefix=maybe_prefix(prefix, "model"),
+            use_confidence_head=self._confidence_head_required,
         )
         self.lm_head = ParallelLMHead(
             self.config.vocab_size,
@@ -311,6 +369,21 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
     def markov_bias(self, markov_embed: torch.Tensor) -> torch.Tensor:
         return self.model.markov_head.bias(markov_embed)
 
+    def confidence_logits(
+        self,
+        hidden_states: torch.Tensor,
+        markov_embeds: torch.Tensor,
+    ) -> torch.Tensor:
+        if not self._confidence_head_loaded:
+            raise RuntimeError(
+                "DSpark confidence logits were requested, but the draft "
+                "checkpoint did not provide confidence_head.proj.weight."
+            )
+        confidence_head = self.model.confidence_head
+        if confidence_head is None:
+            raise RuntimeError("DSpark confidence head was not initialized.")
+        return confidence_head(hidden_states, markov_embeds)
+
     def map_draft_to_target(self, draft_ids: torch.Tensor) -> torch.Tensor:
         return draft_ids
 
@@ -351,6 +424,11 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
         for checkpoint_name, loaded_weight in weights:
             name = self._remap_dspark_name(checkpoint_name)
             if name is None:
+                continue
+            # Ordinary serving does not instantiate the optional diagnostic /
+            # scheduler head, so ignore its checkpoint tensor without adding
+            # an unused parameter to the runtime model.
+            if name.startswith("model.confidence_head.") and name not in params_dict:
                 continue
             if name.endswith(".scale"):
                 suffix = (
@@ -416,24 +494,54 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
 
         for layer in self.model.layers:
             layer.ffn.finalize_mega_moe_weights()
+        if (
+            get_pp_group().world_size > 1
+            and "model.embed_tokens.weight" not in loaded_params
+        ):
+            # Under pipeline parallelism the drafter cannot share the
+            # target's embedding (first stage) and runs on its own table;
+            # an unloaded table means random embeddings, not an error.
+            raise RuntimeError(
+                "DSpark drafter: the checkpoint supplied no 'embed.weight' for "
+                "the drafter's own embedding, which pipeline parallelism needs."
+            )
+        confidence_weight_name = "model.confidence_head.proj.weight"
+        self._confidence_head_loaded = confidence_weight_name in loaded_params
+        if self._confidence_head_required and not self._confidence_head_loaded:
+            raise ValueError(
+                "DSpark confidence collection requires the draft checkpoint "
+                f"parameter {confidence_weight_name!r}."
+            )
         logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
         return loaded_params
 
+    def skip_checkpoint_weight(self, name: str) -> bool:
+        # The drafter ships inside its target's checkpoint; without this the
+        # loader reads the whole target (~160 GB for DSv4-Flash) only for
+        # load_weights to drop everything but mtp.*.
+        return self._remap_dspark_name(name) is None
+
     @staticmethod
     def _remap_dspark_name(name: str) -> str | None:
+        if name == "embed.weight":
+            # The target's embedding also fills the drafter's own table. With
+            # PP=1 the proposer replaces it by the shared target embedding
+            # afterwards; under pipeline parallelism the target embedding
+            # lives on the first stage and the drafter on the last, so this
+            # copy is the one the drafter runs on.
+            return "model.embed_tokens.weight"
         match = re.match(r"mtp\.(\d+)\.(.*)", name)
         if match is None:
             return None
         stage = int(match.group(1))
         rest = match.group(2)
-        if rest.startswith("confidence_head."):
-            return None
         head_prefixes = (
             "norm.",
             "hc_head_fn",
             "hc_head_base",
             "hc_head_scale",
             "markov_head.",
+            "confidence_head.",
         )
         if rest.startswith(("main_proj.", "main_norm.")) or rest.startswith(
             head_prefixes

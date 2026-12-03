@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterable
 from enum import Enum
 from typing import Literal, cast, overload
 
+import regex as re
 import torch
 from torch.nn.parameter import UninitializedParameter
 
@@ -329,6 +330,7 @@ class FusedMoE(PluggableLayer):
             has_bias=has_bias,
             is_act_and_mul=is_act_and_mul,
             is_lora_enabled=vllm_config.lora_config is not None,
+            apply_router_weight_on_input=self.apply_router_weight_on_input,
             activation=self.activation,
             device=vllm_config.device_config.device,
             routing_method=self.routing_method_type,
@@ -905,6 +907,12 @@ class FusedMoE(PluggableLayer):
 
         is_gguf_weight = getattr(param, "is_gguf_weight", False)
         is_gguf_weight_type = getattr(param, "is_gguf_weight_type", False)
+        if (packed_loader := getattr(param, "packed_expert_loader", None)) is not None:
+            packed_loader(self, param, loaded_weight, shard_id, expert_id)
+            return True if return_success else None
+        if (gguf_loader := getattr(param, "gguf_expert_loader", None)) is not None:
+            gguf_loader(self, param, loaded_weight, shard_id, expert_id)
+            return True if return_success else None
         if is_gguf_weight_type:
             param.weight_type = loaded_weight.item()
             param.data.copy_(loaded_weight)
@@ -1142,6 +1150,33 @@ class FusedMoE(PluggableLayer):
 
         return False if return_success else None
 
+    _EXPERT_ENTRY = re.compile(r"experts\.\d+\.[^.]+\.")
+    _EXPERT_SUBSTRING = re.compile(r"(?=(experts\.\d+\.[^.]+\.))")
+
+    def _matching_expert_entries(self, mapping, qual_name):
+        """Mapping entries whose weight name occurs in ``qual_name``, in order.
+
+        Per-expert names ``experts.<id>.<projection>.`` are looked up from the
+        substrings of that form in ``qual_name``; this is the same set the
+        linear substring scan finds. Other entries keep the scan.
+        """
+        index = getattr(self, "_expert_mapping_index", None)
+        if index is None or index[0] is not mapping:
+            by_name: dict[str, list[int]] = {}
+            others: list[int] = []
+            for position, entry in enumerate(mapping):
+                if self._EXPERT_ENTRY.fullmatch(entry[1]):
+                    by_name.setdefault(entry[1], []).append(position)
+                else:
+                    others.append(position)
+            index = (mapping, by_name, others)
+            self._expert_mapping_index = index
+        _, by_name, others = index
+        positions = {p for p in others if mapping[p][1] in qual_name}
+        for match in self._EXPERT_SUBSTRING.finditer(qual_name):
+            positions.update(by_name.get(match.group(1), ()))
+        return [mapping[p] for p in sorted(positions)]
+
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[str]:
@@ -1152,9 +1187,12 @@ class FusedMoE(PluggableLayer):
             )
         for expert_name, loaded_weight in weights:
             qual_name = f"{self.layer_name}.{expert_name}"
-            for param_name, weight_name, expert_id, shard_id in expert_mapping:
-                if weight_name not in qual_name:
-                    continue
+            for (
+                param_name,
+                weight_name,
+                expert_id,
+                shard_id,
+            ) in self._matching_expert_entries(expert_mapping, qual_name):
                 weight_name = qual_name.replace(weight_name, param_name)
                 param_name = weight_name.removeprefix(f"{self.layer_name}.")
                 param = getattr(self, param_name)
@@ -1323,6 +1361,14 @@ class FusedMoE(PluggableLayer):
             input_ids,
         )
 
+    def forward_partials(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return self.runner.forward_partials(hidden_states, router_logits, input_ids)
+
     @property
     def expert_map(self) -> torch.Tensor | None:
         return (
@@ -1338,6 +1384,7 @@ class FusedMoE(PluggableLayer):
         ckpt_up_proj_name: str,
         num_experts: int,
         num_redundant_experts: int = 0,
+        include_fused: bool = False,
     ) -> list[tuple[str, str, int, str]]:
         num_physical_experts = num_experts + num_redundant_experts
 
@@ -1357,7 +1404,48 @@ class FusedMoE(PluggableLayer):
             else ""
         )
 
-        return [
+        fused_mapping: list[tuple[str, str, int, str]] = []
+        if include_fused:
+            gate_up_name = None
+            if ckpt_gate_proj_name == "gate_proj" and ckpt_up_proj_name == "up_proj":
+                gate_up_name = "gate_up_proj"
+            elif ckpt_gate_proj_name == "w1" and ckpt_up_proj_name == "w3":
+                gate_up_name = "w13"
+            else:
+                logger.warning(
+                    "Unexpected gate/up projection names: %s, %s. "
+                    "Fused gate/up mapping will be skipped.",
+                    ckpt_gate_proj_name,
+                    ckpt_up_proj_name,
+                )
+
+            if gate_up_name is not None:
+                # Some checkpoints store every expert in one 3D tensor and
+                # concatenate gate/up along dim 1. FusedMoE.load_weights
+                # already knows how to split and TP-shard that layout; these
+                # aliases make the checkpoint names reachable.
+                fused_mapping = [
+                    (
+                        f"experts.{base_layer}w13_weight",
+                        f"experts.{gate_up_name}",
+                        0,
+                        "w1",
+                    ),
+                    (
+                        f"experts.{base_layer}w13_weight",
+                        f"experts.{gate_up_name}",
+                        1,
+                        "w3",
+                    ),
+                    (
+                        f"experts.{base_layer}w2_weight",
+                        f"experts.{ckpt_down_proj_name}",
+                        0,
+                        "w2",
+                    ),
+                ]
+
+        per_expert_mapping = [
             # (param_name, weight_name, expert_id, shard_id)
             (
                 f"experts.{base_layer}w13_"
@@ -1374,6 +1462,7 @@ class FusedMoE(PluggableLayer):
                 ("w3", ckpt_up_proj_name),
             ]
         ]
+        return fused_mapping + per_expert_mapping
 
     @property
     def hidden_size(self) -> int:
@@ -1404,6 +1493,7 @@ def fused_moe_make_expert_params_mapping(
     ckpt_up_proj_name: str,
     num_experts: int,
     num_redundant_experts: int = 0,
+    include_fused: bool = False,
 ) -> list[tuple[str, str, int, str]]:
     return FusedMoE.make_expert_params_mapping(
         model,
@@ -1412,6 +1502,7 @@ def fused_moe_make_expert_params_mapping(
         ckpt_up_proj_name,
         num_experts,
         num_redundant_experts,
+        include_fused,
     )
 
 

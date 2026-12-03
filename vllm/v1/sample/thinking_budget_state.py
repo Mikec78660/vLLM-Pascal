@@ -99,8 +99,8 @@ class ThinkingBudgetStateHolder:
 
         for i1, i2, direction in batch_update.moved:
             if direction == MoveDirectionality.SWAP:
-                state1 = self._state.get(i1)
-                state2 = self._state.get(i2)
+                state1 = self._state.pop(i1, None)
+                state2 = self._state.pop(i2, None)
                 if state1 is not None:
                     self._state[i2] = state1
                 if state2 is not None:
@@ -109,6 +109,8 @@ class ThinkingBudgetStateHolder:
                 state = self._state.pop(i1, None)
                 if state is not None:
                     self._state[i2] = state
+                else:
+                    self._state.pop(i2, None)
 
     def update_state(
         self,
@@ -153,9 +155,7 @@ class ThinkingBudgetStateHolder:
                 # the suffix that is present; stripping the full spec length in
                 # the repeated layout drops one real output token.
                 spec_suffix_len = (
-                    max(0, spec_len - 1)
-                    if last_row_for_req is not None
-                    else spec_len
+                    max(0, spec_len - 1) if last_row_for_req is not None else spec_len
                 )
                 # Only strip draft suffix when there are spec tokens; ``[:-0]`` would
                 # clear the whole list (Python treats stop index 0 as "up to empty").
@@ -163,9 +163,7 @@ class ThinkingBudgetStateHolder:
                     spec_suffix_len > 0
                     and len(state["output_tok_ids"]) >= spec_suffix_len
                 ):
-                    state["output_tok_ids"] = state["output_tok_ids"][
-                        :-spec_suffix_len
-                    ]
+                    state["output_tok_ids"] = state["output_tok_ids"][:-spec_suffix_len]
             self._update_think_state(state)
 
     def apply_to_logits(

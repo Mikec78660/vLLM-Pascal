@@ -2,12 +2,30 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import torch
 
-from vllm import envs
+import vllm._sm70_ops as sm70_ops
+from vllm.config.execution_policy import layer_policy
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
+
+
+def _is_exact_sm70_glm_mhc(
+    residual: torch.Tensor, norm_weight: torch.Tensor | None = None
+) -> bool:
+    if residual.dtype != torch.float16 or not current_platform.is_cuda():
+        return False
+    capability = current_platform.get_device_capability()
+    if capability is None or capability.to_int() != 70:
+        return False
+    if residual.shape[-2:] != (4, 4096):
+        return False
+    return norm_weight is None or norm_weight.dtype == torch.float16
+
+
+def _sm70_mhc_n_splits(num_tokens: int) -> int:
+    return 8 if num_tokens <= 16 else (4 if num_tokens <= 128 else 2)
 
 
 def _require_mhc_activation_dtype(
@@ -220,7 +238,12 @@ def mhc_pre_tilelang(
     from vllm.utils.deep_gemm import is_deep_gemm_supported
 
     use_deep_gemm = is_deep_gemm_supported()
-    if use_deep_gemm:
+    use_sm70_triton = norm_weight is not None and _is_exact_sm70_glm_mhc(
+        residual_flat, norm_weight
+    )
+    if use_sm70_triton:
+        n_splits = _sm70_mhc_n_splits(num_tokens)
+    elif use_deep_gemm:
         # these numbers are from deepgemm kernel impl
         block_k = 64
         block_m = 64
@@ -246,7 +269,19 @@ def mhc_pre_tilelang(
     )
 
     residual_2d = residual_flat.view(num_tokens, hc_mult * hidden_size)
-    if use_deep_gemm:
+    if use_sm70_triton:
+        from vllm.model_executor.kernels.mhc.triton import (
+            sm70_mhc_prenorm_staging,
+        )
+
+        logger.info_once("SM70 GLM mHC Triton standalone-pre path enabled.")
+        sm70_mhc_prenorm_staging(
+            residual_2d,
+            fn,
+            gemm_out_mul,
+            gemm_out_sqrsum,
+        )
+    elif use_deep_gemm:
         tf32_hc_prenorm_gemm(
             residual_2d,
             fn,
@@ -264,7 +299,30 @@ def mhc_pre_tilelang(
             hc_mult,
         )
 
-    if norm_weight is None:
+    if use_sm70_triton:
+        from vllm.model_executor.kernels.mhc.triton import (
+            sm70_mhc_pre_norm_from_staging,
+        )
+
+        assert norm_weight is not None
+        sm70_mhc_pre_norm_from_staging(
+            gemm_out_mul,
+            gemm_out_sqrsum,
+            hc_scale,
+            hc_base,
+            residual_flat,
+            post_mix,
+            comb_mix,
+            layer_input,
+            norm_weight,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            norm_eps,
+        )
+    elif norm_weight is None:
         mhc_pre_big_fuse_tilelang(
             gemm_out_mul,
             gemm_out_sqrsum,
@@ -407,6 +465,16 @@ def mhc_pre_broadcast_tilelang(
     assert norm_weight is not None
 
     num_tokens = residual.shape[0]
+    capability = (
+        current_platform.get_device_capability() if current_platform.is_cuda() else None
+    )
+    use_sm70_triton = (
+        use_fp16
+        and capability is not None
+        and capability.to_int() == 70
+        and hidden_size == 4096
+        and hc_mult == 4
+    )
     residual_out = torch.empty(
         num_tokens,
         hc_mult,
@@ -424,7 +492,9 @@ def mhc_pre_broadcast_tilelang(
         num_tokens, hidden_size, dtype=activation_dtype, device=residual.device
     )
 
-    if use_fp16:
+    if use_sm70_triton:
+        n_splits = 2 if num_tokens <= 16 else 1
+    elif use_fp16:
         # The SM70 path uses the same FP32 accumulation as the regular
         # TileLang prenorm kernel. Split-K is deliberately disabled: its
         # V100 shape must satisfy the fixed 512-thread reduction contract.
@@ -441,7 +511,20 @@ def mhc_pre_broadcast_tilelang(
         n_splits, num_tokens, dtype=torch.float32, device=residual.device
     )
 
-    if use_fp16:
+    if use_sm70_triton:
+        from vllm.model_executor.kernels.mhc.triton import (
+            sm70_mhc_prenorm_staging,
+        )
+
+        logger.info_once("SM70 GLM mHC Triton broadcast-pre path enabled.")
+        sm70_mhc_prenorm_staging(
+            residual,
+            fn_broadcast,
+            gemm_out_mul,
+            gemm_out_sqrsum,
+            sqrsum_mult=hc_mult,
+        )
+    elif use_fp16:
         _tilelang_hc_prenorm_gemm(
             residual,
             fn_broadcast,
@@ -462,33 +545,95 @@ def mhc_pre_broadcast_tilelang(
             n_splits,
         )
 
-    mhc_pre_big_fuse_broadcast_with_norm_tilelang(
-        gemm_out_mul,
-        gemm_out_sqrsum,
-        hc_scale,
-        hc_base,
-        residual,
-        residual_out,
-        post_mix,
-        comb_mix,
-        layer_input,
-        norm_weight,
-        hidden_size,
-        rms_eps,
-        hc_pre_eps,
-        hc_sinkhorn_eps,
-        hc_post_mult_value,
-        sinkhorn_repeat,
-        norm_eps,
-        n_splits,
-        hc_mult,
-        use_fp16=use_fp16,
-    )
+    if use_sm70_triton:
+        from vllm.model_executor.kernels.mhc.triton import (
+            sm70_mhc_pre_norm_from_staging,
+        )
+
+        residual_out.copy_(residual.unsqueeze(1))
+        sm70_mhc_pre_norm_from_staging(
+            gemm_out_mul,
+            gemm_out_sqrsum,
+            hc_scale,
+            hc_base,
+            residual_out,
+            post_mix,
+            comb_mix,
+            layer_input,
+            norm_weight,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            norm_eps,
+        )
+    else:
+        mhc_pre_big_fuse_broadcast_with_norm_tilelang(
+            gemm_out_mul,
+            gemm_out_sqrsum,
+            hc_scale,
+            hc_base,
+            residual,
+            residual_out,
+            post_mix,
+            comb_mix,
+            layer_input,
+            norm_weight,
+            hidden_size,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            norm_eps,
+            n_splits,
+            hc_mult,
+            use_fp16=use_fp16,
+        )
     return (
         residual_out,
         post_mix.unsqueeze(-1),
         comb_mix.view(num_tokens, hc_mult, hc_mult),
         layer_input,
+    )
+
+
+def _mhc_pre_broadcast_tilelang_fake(
+    residual: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    n_splits: int = 1,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float = 1e-6,
+    fn_broadcast: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    del (
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        n_splits,
+        norm_weight,
+        norm_eps,
+        fn_broadcast,
+    )
+    num_tokens, hidden_size = residual.shape
+    hc_mult = fn.shape[1] // hidden_size
+    return (
+        residual.new_empty((num_tokens, hc_mult, hidden_size)),
+        residual.new_empty((num_tokens, hc_mult, 1), dtype=torch.float32),
+        residual.new_empty((num_tokens, hc_mult, hc_mult), dtype=torch.float32),
+        residual.new_empty((num_tokens, hidden_size)),
     )
 
 
@@ -498,11 +643,17 @@ def mhc_post_tilelang(
     post_layer_mix: torch.Tensor,
     comb_res_mix: torch.Tensor,
 ) -> torch.Tensor:
+    activation_dtype = _require_mhc_activation_dtype(residual, ("x", x))
+    if _is_exact_sm70_glm_mhc(residual):
+        from vllm.model_executor.kernels.mhc.triton import sm70_mhc_post
+
+        logger.info_once("SM70 GLM mHC Triton standalone-post path enabled.")
+        return sm70_mhc_post(x, residual, post_layer_mix, comb_res_mix)
+
     from vllm.model_executor.kernels.mhc.tilelang_kernels import (
         mhc_post_tilelang as _mhc_post_kernel,
     )
 
-    activation_dtype = _require_mhc_activation_dtype(residual, ("x", x))
     out = torch.empty_like(residual)
     _mhc_post_kernel(
         comb_res_mix,
@@ -604,7 +755,16 @@ def mhc_fused_post_pre_tilelang(
     use_small_fma = num_tokens <= 16
     if use_small_fma:
         # TODO(gnovack): investigate autotuning these heuristics
+        # GLM-5.3 verifies eight rows at once. On SM70, grouping twelve of the
+        # 24 outputs per CTA reduces dot-stage scheduling overhead without
+        # changing the per-output FP32 accumulation order.
         tile_n = 2 if num_tokens < 8 else 3
+        if (
+            num_tokens == 8
+            and norm_weight is not None
+            and _is_exact_sm70_glm_mhc(residual_flat, norm_weight)
+        ):
+            tile_n = 12
         n_splits = 8 if (num_tokens < 8 and hidden_size <= 4096) else 4
     else:
         if use_deep_gemm:
@@ -621,18 +781,33 @@ def mhc_fused_post_pre_tilelang(
         current_platform.get_device_capability() if current_platform.is_cuda() else None
     )
     use_sm70_fp32_stage = (
-        envs.VLLM_SM70_DSV4_MHC_FP32_STAGE
+        layer_policy().value("mhc_fp32_stage")
         and use_small_fma
         and use_fp16
         and capability is not None
         and capability.to_int() == 70
-        and num_tokens == 1
+        and 1 <= num_tokens <= 8
         and hidden_size == 4096
         and hc_mult == 4
         and hc_mult3 == 24
-        and tile_n == 2
-        and n_splits == 8
+        and (
+            (num_tokens < 8 and tile_n == 2 and n_splits == 8)
+            or (num_tokens == 8 and tile_n == 12 and n_splits == 4)
+        )
     )
+    use_sm70_fused_post_dot_q8 = (
+        use_sm70_fp32_stage
+        and layer_policy().mhc_fused_post_dot
+        and 1 <= num_tokens <= 8
+        and n_splits in (4, 8)
+    )
+    use_sm70_triton_large = (
+        norm_weight is not None
+        and _is_exact_sm70_glm_mhc(residual_flat, norm_weight)
+        and not use_small_fma
+    )
+    if use_sm70_triton_large:
+        n_splits = _sm70_mhc_n_splits(num_tokens)
 
     gemm_out_mul = torch.empty(
         n_splits,
@@ -650,7 +825,7 @@ def mhc_fused_post_pre_tilelang(
     residual_cur = torch.empty_like(residual_flat)
     residual_cur_fp32 = (
         torch.empty_like(residual_flat, dtype=torch.float32)
-        if use_sm70_fp32_stage
+        if use_sm70_fp32_stage and not use_sm70_fused_post_dot_q8
         else None
     )
     post_mix_cur = torch.empty(
@@ -673,7 +848,32 @@ def mhc_fused_post_pre_tilelang(
     )
 
     if use_small_fma:
-        if use_sm70_fp32_stage:
+        if use_sm70_fused_post_dot_q8:
+            if not hasattr(torch.ops._C, "sm70_glm_mhc_post_dot_q8_out"):
+                raise RuntimeError(
+                    "SM70 GLM mHC fused q8 post+dot requires the native CUDA "
+                    "op. Rebuild vLLM from source with CUDA arch 7.0."
+                )
+            # Output tiling does not change each output's accumulation order.
+            # Six outputs per CTA is the lowest-latency native SM70 variant.
+            native_tile_n = 6
+            logger.info_once(
+                "SM70 GLM mHC fused native post+dot enabled for 1-8 tokens "
+                "(tile_n=%d).",
+                native_tile_n,
+            )
+            sm70_ops.sm70_glm_mhc_post_dot_q8_out(
+                residual_cur,
+                gemm_out_mul,
+                gemm_out_sqrsum,
+                comb_res_mix_flat,
+                residual_flat,
+                post_layer_mix_flat,
+                x_flat,
+                fn.view(hc_mult3, hc_mult, hidden_size),
+                native_tile_n,
+            )
+        elif use_sm70_fp32_stage:
             assert residual_cur_fp32 is not None
             logger.info_once("SM70 DeepSeek V4 mHC FP32 staging decode path enabled.")
             sm70_mhc_post_fp32_stage_tilelang(
@@ -716,19 +916,42 @@ def mhc_fused_post_pre_tilelang(
                 use_fp16=use_fp16,
             )
     else:
-        mhc_post_tilelang(
-            comb_res_mix_flat,
-            residual_flat,
-            post_layer_mix_flat,
-            x_flat,
-            residual_cur,
-            residual.shape[-2],
-            residual.shape[-1],
-            use_fp16=use_fp16,
-        )
+        if use_sm70_triton_large:
+            from vllm.model_executor.kernels.mhc.triton import sm70_mhc_post
+
+            logger.info_once("SM70 GLM mHC Triton large-M fused path enabled.")
+            sm70_mhc_post(
+                x_flat,
+                residual_flat,
+                post_layer_mix_flat,
+                comb_res_mix_flat,
+                residual_cur,
+            )
+        else:
+            mhc_post_tilelang(
+                comb_res_mix_flat,
+                residual_flat,
+                post_layer_mix_flat,
+                x_flat,
+                residual_cur,
+                residual.shape[-2],
+                residual.shape[-1],
+                use_fp16=use_fp16,
+            )
 
         residual_cur_2d = residual_cur.view(num_tokens, hc_mult * hidden_size)
-        if use_deep_gemm:
+        if use_sm70_triton_large:
+            from vllm.model_executor.kernels.mhc.triton import (
+                sm70_mhc_prenorm_staging,
+            )
+
+            sm70_mhc_prenorm_staging(
+                residual_cur_2d,
+                fn,
+                gemm_out_mul,
+                gemm_out_sqrsum,
+            )
+        elif use_deep_gemm:
             from vllm.utils.deep_gemm import tf32_hc_prenorm_gemm
 
             tf32_hc_prenorm_gemm(
@@ -748,7 +971,37 @@ def mhc_fused_post_pre_tilelang(
                 hc_mult,
             )
 
-    if norm_weight is None:
+    use_sm70_pre_norm = (
+        use_fp16
+        and capability is not None
+        and capability.to_int() == 70
+        and norm_weight is not None
+        and hidden_size == 4096
+        and hc_mult == 4
+    )
+    if use_sm70_pre_norm:
+        from vllm.model_executor.kernels.mhc.triton import (
+            sm70_mhc_pre_norm_from_staging,
+        )
+
+        sm70_mhc_pre_norm_from_staging(
+            gemm_out_mul,
+            gemm_out_sqrsum,
+            hc_scale,
+            hc_base,
+            residual_cur,
+            post_mix_cur,
+            comb_mix_cur,
+            layer_input_cur,
+            norm_weight,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            norm_eps,
+        )
+    elif norm_weight is None:
         mhc_pre_big_fuse_tilelang(
             gemm_out_mul,
             gemm_out_sqrsum,
@@ -907,6 +1160,12 @@ direct_register_custom_op(
     op_func=mhc_pre_tilelang,
     mutates_args=[],
     fake_impl=_mhc_pre_tilelang_fake,
+)
+direct_register_custom_op(
+    op_name="mhc_pre_broadcast_tilelang",
+    op_func=mhc_pre_broadcast_tilelang,
+    mutates_args=[],
+    fake_impl=_mhc_pre_broadcast_tilelang_fake,
 )
 direct_register_custom_op(
     op_name="mhc_post_tilelang",
