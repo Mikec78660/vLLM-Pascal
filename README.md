@@ -41,6 +41,103 @@ Provenance note: the same patches also exist on the preserved experimental
 v1.3.0-merged line (tag `legacy/a561ea8a1-preconsolidate`); this branch
 carries them as hand-tuned files, not that commit history.
 
+
+## Build from a fresh clone
+
+Everything needed to build is in this repo **except two external prerequisites**,
+both of which are documented here so a fresh machine can build without any
+"migrated" state:
+
+1. **CUDA 12.9 toolkit** (`nvcc`, at `$CUDA_HOME`, default `/usr/local/cuda`).
+2. **The custom PyTorch wheel** `torch-2.13.0a0+gitcf30153` (cp313, built for
+   `sm_60/sm_61`) plus its `nvidia_*_cu12` companion wheels. A stock PyPI torch is
+   **not** built for Pascal (no sm_60/61 kernels) and will not work. This wheel
+   bundle is the one artifact that lives outside the repo — it is a binary build
+   of a third-party project, not part of our source. It is kept in the
+   [vLLM-Pascal release assets](https://github.com/Mikec78660/vLLM-Pascal/releases)
+   (see the pinned version below). If you build torch yourself instead, it must be
+   compiled with `-Dtorch_CUDA_ARCH_LIST=6.0;6.1`.
+
+The wheel is built with `setup.py bdist_wheel` (CMake + nvcc) and the runtime is a
+`requirements/runtime_pascal.txt` install. No `/opt` paths, no server-specific
+state — the build script derives the repo root from its own location.
+
+### 0. Prerequisites
+
+- Linux x86_64, Python **3.13**, a GPU with Pascal (CC 6.0/6.1) drivers.
+- CUDA 12.9 toolkit. On Debian/Ubuntu:
+  ```bash
+  # add the NVIDIA cuda repo for your distro, then:
+  sudo apt-get install -y cuda-toolkit-12-9
+  echo /usr/local/cuda/lib64 | sudo tee /etc/ld.so.conf.d/cuda.conf && sudo ldconfig
+  nvcc --version   # confirm 12.9
+  ```
+
+### 1. Clone
+
+```bash
+git clone https://github.com/Mikec78660/vLLM-Pascal.git
+cd vLLM-Pascal
+```
+
+### 2. Create the venv and install the custom torch wheel
+
+```bash
+# install uv (if not present):  pip install uv   (or: curl -LsSf https://astral.sh/uv/install.sh | sh)
+uv venv --python 3.13 .venv-pascal
+
+# fetch the pinned torch wheel bundle (see release assets) — example:
+WHEELS=./wheels
+mkdir -p "$WHEELS"
+# download the release asset tarball containing torch + nvidia_*_cu12 wheels into $WHEELS
+#   (asset name is pinned in the release notes; extract so $WHEELS/*.whl are present)
+
+uv pip install --python .venv-pascal/bin/python --find-links "$WHEELS" torch
+uv pip install --python .venv-pascal/bin/python \
+    setuptools wheel cmake ninja packaging
+```
+
+### 3. Build the wheel
+
+```bash
+./build-pascal.sh                 # uses ./wheels + ./.venv-pascal by default
+# or with explicit overrides:
+VENV=/abs/path/venv WHEELS=/abs/path/wheels MAX_JOBS=38 ./build-pascal.sh
+```
+
+Output: `dist/1cat_vllm-<ver>+cu129-cp313-cp313-linux_x86_64.whl`.
+
+### 4. Install the built wheel + runtime deps (to serve)
+
+```bash
+uv pip install --python .venv-pascal/bin/python dist/1cat_vllm-*.whl
+uv pip install --python .venv-pascal/bin/python -r requirements/runtime_pascal.txt
+```
+
+### 5. Serve (Pascal fleet env vars)
+
+torch's C++ libs (e.g. `libnvshmem_host.so.3`) live under the venv's
+`nvidia/*/lib` dirs and are **not** on the default loader path. Set
+`LD_LIBRARY_PATH` to them (or add a host `ld.so.conf.d` entry) before any
+`vllm`/`torch` invocation:
+
+```bash
+VENV=$PWD/.venv-pascal
+export LD_LIBRARY_PATH="$(ls -d $VENV/lib/python*/site-packages/nvidia/*/lib | tr '\n' ':' | sed 's/:$//')$LD_LIBRARY_PATH"
+
+export CUDA_DEVICE_ORDER=PCI_BUS_ID        # REQUIRED: default order != PCI order on LXC
+export NCCL_CUMEM_HOST_ENABLE=0            # REQUIRED on the P4 fleet
+CUDA_VISIBLE_DEVICES=0,1 vllm serve /path/to/model \
+  --tensor-parallel-size 2 \
+  --max-model-len 4096 \
+  --max-num-seqs 16 \
+  --gpu-memory-utilization 0.88
+```
+
+> The exact per-model `--max-model-len` / `--gpu-memory-utilization` values are in
+> the **Test system** and **Results** sections below (measured KV pools per
+> model + GPU count).
+
 ## Test system
 
 ### Current primary: `pve-g.lan` → LXC CT 101 `vllm-dev` (all 2026-11 numbers)
