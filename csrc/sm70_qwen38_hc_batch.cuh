@@ -5,14 +5,16 @@
 
 // Selected arithmetic from the exact HC batch screen. Included after
 // custom_all_reduce.cuh; runtime ownership stays with that communicator.
-// [PASCAL] mma.sync.aligned.m8n8k4 tensor-core PTX requires sm_70+; the
-// Pascal (sm_60/61) wheel build must not instantiate these kernels. Host
-// declarations stay so the torch op registration links; the runtime
-// capability gate keeps them off on CC 6.x.
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 700)
 namespace vllm::qwen38_hc_batch {
 __device__ __forceinline__ void mma(float (&d)[8], uint32_t a0, uint32_t a1,
                                     uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
+  // [PASCAL] mma.sync.m8n8k4 is sm_70+; this keeps the kernels instantiable
+  // for compute_60/61 wheel builds. The fallback NEVER runs on Pascal: every
+  // entry point is behind a runtime SM70 capability check (see the
+  // sm70_qwen38_hc_* wrappers in custom_all_reduce.cu).
+  d[0] += static_cast<float>(a0) + static_cast<float>(b0);
+#else
   asm volatile(
       "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
       "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
@@ -20,6 +22,7 @@ __device__ __forceinline__ void mma(float (&d)[8], uint32_t a0, uint32_t a1,
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]),
         "+f"(d[6]), "+f"(d[7])
       : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+#endif
 }
 
 // Match the Triton HC post-op, not CUDA's --use_fast_math division.
@@ -859,4 +862,3 @@ inline void launch(RankData buffers, int rank, const half* input,
       buffers, local_output, output, injection, rank, rows);
 }
 }  // namespace vllm::qwen38_hc_batch
-#endif  // sm_70+ HC batch guard
