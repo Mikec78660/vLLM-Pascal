@@ -43,6 +43,7 @@ carries them as hand-tuned files, not that commit history.
 
 
 
+
 ## Build from a fresh clone
 
 Everything needed to build is in this repo **except two external prerequisites**,
@@ -116,19 +117,34 @@ uv pip install --python .venv-pascal/bin/python dist/1cat_vllm-*.whl
 uv pip install --python .venv-pascal/bin/python -r requirements/runtime_pascal.txt
 ```
 
-### 5. Serve (Pascal fleet env vars)
+### 5. Serve (load a model)
 
-torch's C++ libs (e.g. `libnvshmem_host.so.3`) live under the venv's
-`nvidia/*/lib` dirs and are **not** on the default loader path. Set
-`LD_LIBRARY_PATH` to them (or add a host `ld.so.conf.d` entry) before any
-`vllm`/`torch` invocation:
+There is no launch script — the engine is started with a single `vllm serve`
+command line. Tweak the flags directly (that's the point: no file to edit).
+
+First, two things every Pascal invocation needs:
 
 ```bash
+# (a) torch's C++ libs (e.g. libnvshmem_host.so.3) live under the venv's
+#     nvidia/*/lib dirs and are NOT on the default loader path.
 VENV=$PWD/.venv-pascal
 export LD_LIBRARY_PATH="$(ls -d $VENV/lib/python*/site-packages/nvidia/*/lib | tr '\n' ':' | sed 's/:$//')$LD_LIBRARY_PATH"
 
-export CUDA_DEVICE_ORDER=PCI_BUS_ID        # REQUIRED: default order != PCI order on LXC
-export NCCL_CUMEM_HOST_ENABLE=0            # REQUIRED on the P4 fleet
+# (b) Pascal fleet env vars (REQUIRED)
+export CUDA_DEVICE_ORDER=PCI_BUS_ID   # default runtime order != PCI order on LXC
+export NCCL_CUMEM_HOST_ENABLE=0       # required on the P4 fleet
+```
+
+**Minimal — single GPU, just load and serve a model:**
+
+```bash
+CUDA_VISIBLE_DEVICES=0 vllm serve /path/to/model \
+  --max-model-len 4096
+```
+
+**Tensor-parallel (2 GPUs), the common Pascal shape:**
+
+```bash
 CUDA_VISIBLE_DEVICES=0,1 vllm serve /path/to/model \
   --tensor-parallel-size 2 \
   --max-model-len 4096 \
@@ -136,9 +152,10 @@ CUDA_VISIBLE_DEVICES=0,1 vllm serve /path/to/model \
   --gpu-memory-utilization 0.88
 ```
 
-> The exact per-model `--max-model-len` / `--gpu-memory-utilization` values are in
-> the **Test system** and **Results** sections below (measured KV pools per
-> model + GPU count).
+> `--max-model-len` / `--gpu-memory-utilization` / `--max-num-seqs` scale with
+> model size and GPU VRAM. The measured per-model KV pools and recommended values
+> are in the **Test system** and **Results** sections below. On 8 GB cards keep
+> `--max-num-seqs` low (16) — the default 256 OOMs the sampler warmup.
 
 ## Test system
 
