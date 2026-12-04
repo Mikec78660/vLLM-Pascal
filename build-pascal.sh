@@ -77,8 +77,8 @@ PYEOF
 # (a fresh venv from step 2 has only torch + nvidia_*; setup.py also imports
 #  packaging, setuptools, setuptools_rust at module load, even with
 #  VLLM_REQUIRE_RUST_FRONTEND=0). Install them so the script is self-contained.
-"$PY" -m pip install --quiet packaging setuptools setuptools_rust 2>/dev/null || \
-  uv pip install --python "$PY" packaging setuptools setuptools_rust
+"$PY" -m pip install --quiet packaging setuptools setuptools_rust setuptools_scm 2>/dev/null || \
+  uv pip install --python "$PY" packaging setuptools setuptools_rust setuptools_scm
 
 mkdir -p dist
 echo "[build] start $(date)"
