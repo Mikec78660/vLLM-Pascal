@@ -42,6 +42,7 @@ v1.3.0-merged line (tag `legacy/a561ea8a1-preconsolidate`); this branch
 carries them as hand-tuned files, not that commit history.
 
 
+
 ## Build from a fresh clone
 
 Everything needed to build is in this repo **except two external prerequisites**,
@@ -50,13 +51,14 @@ both of which are documented here so a fresh machine can build without any
 
 1. **CUDA 12.9 toolkit** (`nvcc`, at `$CUDA_HOME`, default `/usr/local/cuda`).
 2. **The custom PyTorch wheel** `torch-2.13.0a0+gitcf30153` (cp313, built for
-   `sm_60/sm_61`) plus its `nvidia_*_cu12` companion wheels. A stock PyPI torch is
-   **not** built for Pascal (no sm_60/61 kernels) and will not work. This wheel
-   bundle is the one artifact that lives outside the repo — it is a binary build
-   of a third-party project, not part of our source. It is kept in the
-   [vLLM-Pascal release assets](https://github.com/Mikec78660/vLLM-Pascal/releases)
-   (see the pinned version below). If you build torch yourself instead, it must be
-   compiled with `-Dtorch_CUDA_ARCH_LIST=6.0;6.1`.
+   `sm_60/sm_61`). A stock PyPI torch is **not** built for Pascal (no sm_60/61
+   kernels) and will not work. This is the one artifact that lives outside the
+   repo (it is a binary build of a third-party project, not our source). It is
+   attached to the
+   [v1.3.1-pascal-cu129 release](https://github.com/Mikec78660/vLLM-Pascal/releases/tag/v1.3.1-pascal-cu129).
+   If you build torch yourself instead, it must be compiled with
+   `-Dtorch_CUDA_ARCH_LIST=6.0;6.1`. The `nvidia_*_cu12` companion wheels are
+   standard NVIDIA releases and install from PyPI.
 
 The wheel is built with `setup.py bdist_wheel` (CMake + nvcc) and the runtime is a
 `requirements/runtime_pascal.txt` install. No `/opt` paths, no server-specific
@@ -86,13 +88,13 @@ cd vLLM-Pascal
 # install uv (if not present):  pip install uv   (or: curl -LsSf https://astral.sh/uv/install.sh | sh)
 uv venv --python 3.13 .venv-pascal
 
-# fetch the pinned torch wheel bundle (see release assets) — example:
-WHEELS=./wheels
-mkdir -p "$WHEELS"
-# download the release asset tarball containing torch + nvidia_*_cu12 wheels into $WHEELS
-#   (asset name is pinned in the release notes; extract so $WHEELS/*.whl are present)
+# fetch the custom Pascal torch wheel from the release (the nvidia_*_cu12
+# companions + triton resolve from PyPI automatically)
+REL=https://github.com/Mikec78660/vLLM-Pascal/releases/download/v1.3.1-pascal-cu129
+curl -L -o /tmp/torch-pascal.whl \
+  "$REL/torch-2.13.0a0%2Bgitcf30153-cp313-cp313-linux_x86_64.whl"
 
-uv pip install --python .venv-pascal/bin/python --find-links "$WHEELS" torch
+uv pip install --python .venv-pascal/bin/python /tmp/torch-pascal.whl
 uv pip install --python .venv-pascal/bin/python \
     setuptools wheel cmake ninja packaging
 ```
