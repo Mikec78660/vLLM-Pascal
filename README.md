@@ -89,16 +89,32 @@ cd vLLM-Pascal
 # install uv (if not present):  pip install uv   (or: curl -LsSf https://astral.sh/uv/install.sh | sh)
 uv venv --python 3.13 .venv-pascal
 
-# fetch the custom Pascal torch wheel from the release (the nvidia_*_cu12
-# companions + triton resolve from PyPI automatically)
+# fetch the custom Pascal torch wheel from the release
 REL=https://github.com/Mikec78660/vLLM-Pascal/releases/download/v1.3.1-pascal-cu129
 curl -L -o /tmp/torch-pascal.whl \
   "$REL/torch-2.13.0a0%2Bgitcf30153-cp313-cp313-linux_x86_64.whl"
 
-uv pip install --python .venv-pascal/bin/python /tmp/torch-pascal.whl
+# install it (rename to a valid wheel filename first — uv validates the name)
+cp /tmp/torch-pascal.whl /tmp/torch-2.13.0a0+gitcf30153-cp313-cp313-linux_x86_64.whl
 uv pip install --python .venv-pascal/bin/python \
-    setuptools wheel cmake ninja packaging
+    /tmp/torch-2.13.0a0+gitcf30153-cp313-cp313-linux_x86_64.whl
+
+# torch's C++ libs (libnvshmem_host.so.3 etc.) come from these nvidia_*_cu12
+# wheels — the torch wheel alone does NOT pull them, and `import torch` fails
+# without them. They are standard NVIDIA releases (PyPI).
+uv pip install --python .venv-pascal/bin/python \
+    nvidia-nvshmem-cu12 nvidia-cublas-cu12 nvidia-cudnn-cu12 nvidia-cufft-cu12 \
+    nvidia-curand-cu12 nvidia-cusolver-cu12 nvidia-cusparse-cu12 nvidia-nccl-cu12 \
+    nvidia-nvjitlink-cu12 nvidia-cuda-runtime-cu12 nvidia-cuda-nvrtc-cu12 \
+    nvidia-cuda-cupti-cu12 nvidia-cufile-cu12
+
+# sanity: torch must import and report sm_60/sm_61
+NV_LIBS="$(ls -d .venv-pascal/lib/python3.13/site-packages/nvidia/*/lib | tr '
+' ':' | sed 's/:$//')"
+LD_LIBRARY_PATH="$NV_LIBS" .venv-pascal/bin/python -c \
+    "import torch; print(torch.__version__, torch.cuda.get_arch_list())"
 ```
+
 
 ### 3. Build the wheel
 
@@ -115,7 +131,28 @@ Output: `dist/1cat_vllm-<ver>+cu129-cp313-cp313-linux_x86_64.whl`.
 ```bash
 uv pip install --python .venv-pascal/bin/python dist/1cat_vllm-*.whl
 uv pip install --python .venv-pascal/bin/python -r requirements/runtime_pascal.txt
+
+# GOTCHA 1 — runtime_pascal.txt pulls a stock PyPI torch (e.g. 2.10.0+cu128)
+# which OVERRIDES the custom Pascal torch you installed in step 2, and the
+# vLLM C++ extension then fails to import (undefined torch::Library symbol).
+# Re-pin the custom torch wheel AFTER the runtime deps:
+uv pip install --python .venv-pascal/bin/python --force-reinstall --no-deps \
+    /tmp/torch-2.13.0a0+gitcf30153-cp313-cp313-linux_x86_64.whl
+
+# GOTCHA 2 — PyPI torchvision is built against a different torch/CUDA and its
+# C++ ops (torchvision::nms) are missing at runtime. Use the cu129 build:
+uv pip install --python .venv-pascal/bin/python --no-deps --reinstall \
+    --index-url https://download.pytorch.org/whl/cu129 torchvision==0.28.0+cu129
 ```
+
+Verify the install before serving:
+
+```bash
+NV_LIBS="$(ls -d .venv-pascal/lib/python3.13/site-packages/nvidia/*/lib | tr '
+' ':' | sed 's/:$//')"
+LD_LIBRARY_PATH="$NV_LIBS" .venv-pascal/bin/python -c "import vllm._C; print('vllm._C OK')"
+```
+
 
 ### 5. Serve (load a model)
 
