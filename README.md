@@ -293,6 +293,31 @@ survives for KV, hence the 33k-token pool; TP=4 halves per-card weights (8.58
 GiB) and the KV pool grows **15×**. TP=4 is the production shape; TP=2 is a
 capacity-limited fallback (2 concurrent 16k sessions at best).
 
+**Re-verified on CT 105 (192.168.0.221), 2026-12-04 — TP=2, 2xP40 (idx 2,3),
+int8 KV + `--limit-mm-per-prompt`:** single-stream **25.15 t/s**, 4-concurrent
+**32.61 t/s aggregate** (KV pool 115,507 tokens at util 0.92). Same config as
+the matrix above plus two flags that are now required on this arch:
+
+| flag | why |
+|---|---|
+| `--limit-mm-per-prompt '{"image":0,"video":0}'` | **Required to start.** Qwen3.8-27B is `Qwen3_5ForConditionalGeneration` (multimodal); without this, engine init **deadlocks** in the vision-encoder profile run ("Encoder cache ... profiled with 1 image items") — workers go idle, then `RuntimeError: cancelled` / "Engine core initialization failed". Both `vllm serve` and offline `LLM()` hang this way. Setting image/video to 0 skips the profile and the server starts cleanly. Text-only serving needs it. |
+| `--kv-cache-dtype fp8` | On Pascal the fork aliases `fp8` KV to `int8_per_token_head` (halves KV bytes, grows the pool). Default is fp16 KV; set it explicitly. |
+
+Full launch line (the one that works, 2xP40):
+```bash
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2,3 \
+VLLM_PASCAL_FP32_LM_HEAD=1 VLLM_PASCAL_Q8_LM_HEAD=1 NCCL_CUMEM_HOST_ENABLE=0 \
+vllm serve /path/to/Qwen3.8-27B-FP8 \
+  --tensor-parallel-size 2 --dtype float16 --quantization fp8 \
+  --kv-cache-dtype fp8 --max-model-len 16384 --max-num-seqs 8 \
+  --gpu-memory-utilization 0.92 \
+  --compilation-config '{"mode":0,"cudagraph_mode":"FULL"}' \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":2,"enforce_eager":true,"use_local_argmax_reduction":true}' \
+  --limit-mm-per-prompt '{"image":0,"video":0}'
+```
+(On a mixed P4/P40 box select the P40s by `memory.total ~ /24576/`, not a
+hardcoded index; always `CUDA_DEVICE_ORDER=PCI_BUS_ID`.)
+
 Decode-speed ladder, single stream, 4×P40 (offline engine, 64/256-token steady
 state, same engine flags):
 
