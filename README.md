@@ -68,6 +68,11 @@ state — the build script derives the repo root from its own location.
 ### 0. Prerequisites
 
 - Linux x86_64, Python **3.13**, a GPU with Pascal (CC 6.0/6.1) drivers.
+- Build toolchain: **CMake**, a **C++ compiler** (g++), **ninja**, and **git**.
+  On Debian/Ubuntu:
+  ```bash
+  sudo apt-get install -y cmake g++ gcc ninja-build git
+  ```
 - CUDA 12.9 toolkit. On Debian/Ubuntu:
   ```bash
   # add the NVIDIA cuda repo for your distro, then:
