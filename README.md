@@ -121,6 +121,34 @@ LD_LIBRARY_PATH="$NV_LIBS" .venv-pascal/bin/python -c \
 ```
 
 
+### 2b. Fix the CUDA 12.9 / glibc 2.41 header clash (Debian 13 / trixie only)
+
+On glibc 2.41 (Debian 13), `nvcc` 12.9 fails to compile anything that pulls in
+`<math.h>`: glibc's `bits/mathcalls.h` declares `cospi`/`sinpi`/`tanpi` with
+`noexcept(true)` via `__MATHCALL_VEC`, which clashes with CUDA's own
+`crt/math_functions.h` declarations (incompatible exception specifications).
+CMake's compiler-id probe dies with:
+
+```
+/usr/include/.../bits/mathcalls.h(79): error: exception specification is
+incompatible with that of previous function "cospi" ...
+```
+
+Neutralize the three glibc redeclarations (CUDA already declares them). One-time,
+reversible — a backup is kept:
+
+```bash
+H=/usr/include/x86_64-linux-gnu/bits/mathcalls.h
+cp -n "$H" "$H.orig-cuda129"
+sed -i -E 's|^__MATHCALL_VEC \((cospi|sinpi|tanpi),, \(_Mdouble_ __x\));|/* neutralized: CUDA129-glibc241 clash */|' "$H"
+# verify a trivial .cu now compiles:
+printf '#include <math.h>\n__global__ void k(){float x=sinf(1.0f);}\n' > /tmp/t.cu
+nvcc -arch=sm_61 -c /tmp/t.cu -o /tmp/t.o && echo "header clash fixed"
+```
+
+(Older glibc / other distros do not hit this — skip the step if `nvcc` already
+compiles a trivial `.cu`.)
+
 ### 3. Build the wheel
 
 ```bash
